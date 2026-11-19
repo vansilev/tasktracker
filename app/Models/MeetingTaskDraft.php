@@ -2,6 +2,7 @@
 
 namespace App\Models;
 
+use App\Enums\TaskStatus;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
 
@@ -17,14 +18,22 @@ class MeetingTaskDraft extends Model
     /** Ticked as done right in the meeting, no tracker task (task 480). */
     public const STATUS_DONE = 'done';
 
+    /** Template: priority 6 unless it was said to be urgent (9). */
+    public const PRIORITY_DEFAULT = 6;
+
+    public const PRIORITY_URGENT = 9;
+
     protected $attributes = [
         'status' => self::STATUS_DRAFT,
+        'priority' => self::PRIORITY_DEFAULT,
     ];
 
     protected $fillable = [
         'meeting_id',
         'title',
         'description',
+        'result',
+        'priority',
         'assignee_id',
         'assignment_reason',
         'mentioned_name',
@@ -48,6 +57,7 @@ class MeetingTaskDraft extends Model
         return [
             'deadline' => 'date',
             'start_seconds' => 'float',
+            'priority' => 'integer',
             'done_at' => 'datetime',
         ];
     }
@@ -93,6 +103,6 @@ class MeetingTaskDraft extends Model
         }
 
         return $this->status === self::STATUS_CREATED
-            && $this->task?->status === \App\Enums\TaskStatus::Completed;
+            && $this->task?->status === TaskStatus::Completed;
     }
 }

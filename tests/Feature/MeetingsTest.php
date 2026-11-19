@@ -3,6 +3,7 @@
 namespace Tests\Feature;
 
 use App\Enums\SystemType;
+use App\Enums\TaskStatus;
 use App\Jobs\AnalyzeMeeting;
 use App\Models\AuditLog;
 use App\Models\Meeting;
@@ -15,6 +16,7 @@ use App\Services\Meetings\MeetingPeople;
 use App\Services\Meetings\MeetingTaskCreator;
 use App\Services\Meetings\MeetingTaskExtractor;
 use Illuminate\Console\Scheduling\Schedule;
+use Illuminate\Database\Eloquent\ModelNotFoundException;
 use Illuminate\Support\Facades\Bus;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Validation\ValidationException;
@@ -145,6 +147,93 @@ class MeetingsTest extends TestCase
         Http::assertSent(fn ($request) => str_contains($request->url(), '/chat/completions')
             && $request['response_format']['type'] === 'json_schema'
             && str_contains($request['messages'][1]['content'], '[20] Сергій Саламаха: Сделаю до пятницы.'));
+    }
+
+    public function test_template_rules_are_applied_in_code(): void
+    {
+        config(['services.openai.api_key' => 'test']);
+        $dept = $this->createDepartment();
+        $speaker = $this->createUserInDepartment($dept, 'Васильева Юлия');
+        $meeting = $this->meeting();
+        $answer = [
+            'speakers' => [['speaker' => 'Natalia Svitenko', 'user_id' => $speaker->id, 'external' => false]],
+            'tasks' => [
+                // Urgent → 9; a date without a phrase said in the meeting is dropped; title tidied up.
+                ['title' => ' «оценить сроки клона edu для Auvenda.» ', 'action' => 'Посчитать сроки и бюджет.', 'result' => 'Результат: письменная оценка.', 'urgent' => true, 'assignee_name' => null, 'assignee_user_id' => null, 'speaker' => 'Natalia Svitenko', 'deadline' => '2026-11-23', 'deadline_phrase' => null, 'quote' => '«Павел, посмотрите технически»', 'start_seconds' => 1498],
+                // Not urgent → 6; the said date stays.
+                ['title' => 'Проверить цены на карточках курсов', 'action' => 'Сверить цены.', 'result' => 'Цены совпадают с прайсом.', 'urgent' => false, 'assignee_name' => null, 'assignee_user_id' => null, 'speaker' => 'Natalia Svitenko', 'deadline' => '2026-11-20', 'deadline_phrase' => 'до пятницы', 'quote' => 'Проверю цены', 'start_seconds' => 5],
+            ],
+        ];
+        Http::fake(['api.openai.com/*' => Http::response(['choices' => [['message' => ['content' => json_encode($answer)]]]])]);
+
+        app(MeetingTaskExtractor::class)->analyze($meeting);
+
+        [$first, $second] = $meeting->drafts()->orderBy('sort_order')->get()->all();
+        $this->assertSame(['Оценить сроки клона edu для Auvenda', 'Посчитать сроки и бюджет.', 'Письменная оценка.', 9, null, 'Павел, посмотрите технически'],
+            [$first->title, $first->description, $first->result, $first->priority, $first->deadline, $first->quote]);
+        $this->assertSame([6, '2026-11-20'], [$second->priority, $second->deadline->toDateString()]);
+
+        Http::assertSent(fn ($request) => in_array('urgent', $request['response_format']['json_schema']['schema']['properties']['tasks']['items']['required'], true)
+            && str_contains($request['messages'][0]['content'], 'Не хватает хотя бы одного условия'));
+    }
+
+    public function test_task_from_a_draft_follows_the_three_line_template(): void
+    {
+        $dept = $this->createDepartment('Sales');
+        $admin = $this->createUserInDepartment($dept, 'Admin', SystemType::Admin);
+        $speaker = $this->createUserInDepartment($dept, 'Юлия Васильева');
+        $assignee = $this->createUserInDepartment($dept, 'Павел Бондарчук');
+        $category = $this->createCategory();
+        $meeting = $this->meeting();
+        $draft = MeetingTaskDraft::query()->create([
+            'meeting_id' => $meeting->id,
+            'title' => 'Оценить сроки и стоимость клона edu для Auvenda',
+            'description' => 'Посмотреть, как технически сделать копию edu.tcsavant.com, и посчитать сроки и бюджет.',
+            'result' => 'Письменная оценка — способ реализации, сроки, стоимость.',
+            'priority' => 9,
+            'assignee_id' => $assignee->id,
+            'assignment_reason' => 'named',
+            'speaker_name' => 'Yuliia Vasylieva',
+            'speaker_user_id' => $speaker->id,
+            'quote' => 'Павел, посмотрите технически, по времени, по деньгам',
+            'start_seconds' => 1498,
+        ]);
+
+        $task = app(MeetingTaskCreator::class)->create($admin, $draft, $category->id);
+
+        $this->assertSame(9, (int) $task->priority);
+        $this->assertNull($task->deadline);
+        $this->assertStringContainsString('<p>Посмотреть, как технически', $task->description);
+        $this->assertStringContainsString('<strong>Результат:</strong> Письменная оценка', $task->description);
+        $this->assertStringContainsString('«Павел, посмотрите технически, по времени, по деньгам» — Юлия Васильева, 24:58', $task->description);
+        $this->assertSame(6, (int) MeetingTaskDraft::query()->create(['meeting_id' => $meeting->id, 'title' => 'x', 'assignment_reason' => 'named'])->fresh()->priority);
+    }
+
+    public function test_side_window_edits_and_creates_one_draft(): void
+    {
+        $dept = $this->createDepartment();
+        $admin = $this->createUserInDepartment($dept, 'Admin', SystemType::Admin);
+        $doer = $this->createUserInDepartment($dept, 'Doer');
+        $meeting = $this->meeting(['analyzed_at' => now()]);
+        $one = MeetingTaskDraft::query()->create(['meeting_id' => $meeting->id, 'title' => 'Первая', 'assignment_reason' => 'named', 'assignee_id' => $doer->id]);
+        $two = MeetingTaskDraft::query()->create(['meeting_id' => $meeting->id, 'title' => 'Вторая', 'assignment_reason' => 'named', 'assignee_id' => $doer->id]);
+
+        Volt::actingAs($admin)->test('pages.meetings.show', ['meeting' => $meeting])
+            ->set('categoryId', $this->createCategory()->id)
+            ->call('peek', $one->id)
+            ->assertSee('data-ui="draft-sheet"', false)
+            ->call('setDescription', $one->id, '  Сделать отчёт.  ')
+            ->call('setResult', $one->id, 'Отчёт у руководителя.')
+            ->call('setPriority', $one->id, '9')
+            ->call('createOne', $one->id)
+            ->assertSet('selected', [$two->id])
+            ->call('closePeek')
+            ->assertDontSee('data-ui="draft-sheet"', false);
+
+        $task = Task::query()->sole();
+        $this->assertSame([9, 'Первая'], [(int) $task->priority, $task->title]);
+        $this->assertStringContainsString('Отчёт у руководителя.', $task->description);
+        $this->assertSame(MeetingTaskDraft::STATUS_DRAFT, $two->fresh()->status);
     }
 
     public function test_reanalysis_keeps_drafts_that_already_became_tasks(): void
@@ -624,6 +713,8 @@ class MeetingsTest extends TestCase
         $draft = MeetingTaskDraft::query()->create(['meeting_id' => $meeting->id, 'title' => 'Поправить подпись в письме', 'assignment_reason' => 'named']);
 
         Volt::actingAs($participant)->test('pages.meetings.show', ['meeting' => $meeting])
+            ->assertDontSee('data-ui="draft-sheet"', false)
+            ->call('peek', $draft->id)
             ->assertSee('data-ui="draft-mark-done"', false)
             ->call('markDone', $draft->id)
             ->assertSet('selected', [])
@@ -665,20 +756,23 @@ class MeetingsTest extends TestCase
         $task = app(MeetingTaskCreator::class)->create($admin, $draft, $category->id);
 
         Volt::actingAs($admin)->test('pages.meetings.show', ['meeting' => $meeting])
-            ->assertSee('Задача: '.\App\Enums\TaskStatus::New->label())
+            ->assertSee('№'.$task->number.' · '.TaskStatus::New->label())
             ->assertSee('Сделано 0 из 1')
+            ->call('peek', $draft->id)
+            ->assertSee('data-ui="draft-sheet"', false)
             ->assertDontSee('data-ui="draft-mark-done"', false);
 
-        $task->forceFill(['status' => \App\Enums\TaskStatus::Completed, 'completed_at' => now(), 'closed_by' => $doer->id])->save();
+        $task->forceFill(['status' => TaskStatus::Completed, 'completed_at' => now(), 'closed_by' => $doer->id])->save();
 
         Volt::actingAs($admin)->test('pages.meetings.show', ['meeting' => $meeting])
-            ->assertSee('Задача: '.\App\Enums\TaskStatus::Completed->label())
+            ->assertSee('№'.$task->number.' · '.TaskStatus::Completed->label())
+            ->call('peek', $draft->id)
             ->assertSee('Сделано — Doer', false)
             ->assertSee('Сделано 1 из 1');
         $this->actingAs($admin)->get('/meetings')->assertSee('сделано: 1');
 
         // Reopened in the tracker → no longer counted as done.
-        $task->forceFill(['status' => \App\Enums\TaskStatus::InProgress, 'completed_at' => null])->save();
+        $task->forceFill(['status' => TaskStatus::InProgress, 'completed_at' => null])->save();
         $this->assertFalse($draft->fresh()->isDone());
         $this->actingAs($admin)->get('/meetings')->assertDontSee('сделано: 1');
     }
@@ -695,7 +789,7 @@ class MeetingsTest extends TestCase
             $missing = false;
             try {
                 Volt::actingAs($admin)->test('pages.meetings.show', ['meeting' => $meeting])->call($method, $draft->id);
-            } catch (\Illuminate\Database\Eloquent\ModelNotFoundException) {
+            } catch (ModelNotFoundException) {
                 $missing = true;
             }
             $this->assertTrue($missing, $method);
@@ -703,4 +797,3 @@ class MeetingsTest extends TestCase
         $this->assertSame(['draft', 'dismissed'], [$open->fresh()->status, $dismissed->fresh()->status]);
     }
 }
-
