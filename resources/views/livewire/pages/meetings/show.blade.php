@@ -36,7 +36,7 @@ new #[Layout('components.tasks-layout')] class extends Component
 
     public function with(MeetingPeople $people): array
     {
-        $drafts = $this->meeting->drafts()->with(['assignee.department', 'task', 'mentionedUser'])->get();
+        $drafts = $this->meeting->drafts()->with(['assignee.department', 'task.closedBy', 'task.assignee', 'mentionedUser', 'doneBy'])->get();
         $participants = $people->participants($this->meeting);
 
         $speakers = $this->meeting->speakerNames();
@@ -61,6 +61,8 @@ new #[Layout('components.tasks-layout')] class extends Component
         return [
             'drafts' => $drafts,
             'openCount' => $drafts->where('status', MeetingTaskDraft::STATUS_DRAFT)->count(),
+            'doneCount' => $drafts->filter(fn (MeetingTaskDraft $d) => $d->isDone())->count(),
+            'actionableCount' => $drafts->where('status', '!=', MeetingTaskDraft::STATUS_DISMISSED)->count(),
             'participants' => $participants,
             'users' => $people->users()->groupBy(fn (User $u) => $u->department?->name ?? '—')->sortKeys(),
             'categories' => Category::query()->where('is_active', true)->orderBy('name')->get(['id', 'name']),
@@ -133,6 +135,27 @@ new #[Layout('components.tasks-layout')] class extends Component
     {
         $this->openDraft($draftId)->update(['status' => MeetingTaskDraft::STATUS_DISMISSED]);
         $this->selected = array_values(array_diff($this->selected, [$draftId]));
+    }
+
+    /** Task 480: a small item was done without a tracker task — record who did it and when. */
+    public function markDone(int $draftId, \App\Services\AuditLogService $audit): void
+    {
+        $draft = $this->openDraft($draftId);
+        $draft->update([
+            'status' => MeetingTaskDraft::STATUS_DONE,
+            'done_by' => auth()->id(),
+            'done_at' => now(),
+        ]);
+        $audit->log('meeting.item_done', auth()->user(), $this->meeting, null, ['draft_id' => $draft->id, 'title' => $draft->title]);
+        $this->selected = array_values(array_diff($this->selected, [$draftId]));
+    }
+
+    public function undoDone(int $draftId, \App\Services\AuditLogService $audit): void
+    {
+        $draft = $this->meeting->drafts()->where('status', MeetingTaskDraft::STATUS_DONE)->findOrFail($draftId);
+        $old = ['draft_id' => $draft->id, 'title' => $draft->title, 'done_by' => $draft->done_by, 'done_at' => $draft->done_at?->toIso8601String()];
+        $draft->update(['status' => MeetingTaskDraft::STATUS_DRAFT, 'done_by' => null, 'done_at' => null]);
+        $audit->log('meeting.item_undone', auth()->user(), $this->meeting, $old, null);
     }
 
     public function restore(int $draftId): void
@@ -309,6 +332,9 @@ new #[Layout('components.tasks-layout')] class extends Component
                     {{-- Toolbar --}}
                     <div class="flex flex-col gap-3 border-b border-gray-100 px-4 py-3 sm:flex-row sm:items-center sm:justify-between">
                         <div class="text-xs text-gray-500">
+                            @if ($actionableCount > 0)
+                                <span class="me-2 font-medium text-gray-700" data-ui="meeting-done-count">{{ __('meetings.done_count', ['done' => $doneCount, 'total' => $actionableCount]) }}</span>
+                            @endif
                             @if ($meeting->analyzed_at)
                                 {{ __('meetings.analyzed_by', ['date' => $meeting->analyzed_at->timezone('Europe/Kyiv')->format('d.m.Y H:i'), 'model' => $meeting->analysis_model]) }}
                             @endif
@@ -352,7 +378,7 @@ new #[Layout('components.tasks-layout')] class extends Component
                                     <div class="pt-1">
                                         @if ($open)
                                             <input type="checkbox" value="{{ $draft->id }}" wire:model.live="selected" aria-label="{{ __('Select') }}: {{ $draft->title }}" class="h-4 w-4 rounded border-gray-300 text-primary-600 focus:ring-primary-500">
-                                        @elseif ($draft->status === 'created')
+                                        @elseif ($draft->isDone())
                                             <svg class="h-4 w-4 text-green-600" fill="none" viewBox="0 0 24 24" stroke-width="2.5" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" d="M4.5 12.75l6 6 9-13.5" /></svg>
                                         @else
                                             <span class="block h-4 w-4"></span>
@@ -425,13 +451,31 @@ new #[Layout('components.tasks-layout')] class extends Component
                                                 {{ __('meetings.reason.'.$draft->assignment_reason, ['name' => $draft->mentionedUser?->name ?? $draft->mentioned_name]) }}
                                             </span>
                                             @if ($draft->status === 'created')
-                                                <span class="rounded bg-green-50 px-1.5 py-0.5 text-green-700 ring-1 ring-green-200">{{ __('meetings.created') }}</span>
+                                                @if ($draft->task)
+                                                    <span class="rounded px-1.5 py-0.5 {{ $draft->task->status->badgeClasses() }}" data-ui="draft-task-status">{{ __('meetings.task_status', ['status' => $draft->task->status->label()]) }}</span>
+                                                    @if ($draft->isDone() && $draft->task->completed_at)
+                                                        <span class="text-green-700" data-ui="draft-done-by">{{ __('meetings.done_by', ['name' => $draft->task->closedBy?->name ?? $draft->task->assignee?->name ?? '—', 'date' => $draft->task->completed_at->timezone('Europe/Kyiv')->format('d.m.Y H:i')]) }}</span>
+                                                    @endif
+                                                @else
+                                                    <span class="rounded bg-gray-100 px-1.5 py-0.5 text-gray-600">{{ __('meetings.task_deleted') }}</span>
+                                                @endif
+                                            @elseif ($draft->status === 'done')
+                                                <span class="rounded bg-success-50 px-1.5 py-0.5 text-success-700" data-ui="draft-done-by">{{ __('meetings.done_by', ['name' => $draft->doneBy?->name ?? '—', 'date' => $draft->done_at?->timezone('Europe/Kyiv')->format('d.m.Y H:i')]) }}</span>
+                                                <span class="text-gray-500">{{ __('meetings.done_without_task') }}</span>
                                             @endif
                                         </div>
                                     </div>
                                     <div class="shrink-0 pt-0.5">
                                         @if ($open)
-                                            <button type="button" wire:click="dismiss({{ $draft->id }})" class="text-xs text-gray-500 hover:text-red-600">{{ __('meetings.dismiss') }}</button>
+                                            <div class="flex flex-col items-end gap-1.5">
+                                                <button type="button" wire:click="markDone({{ $draft->id }})" class="inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-xs font-medium text-success-700 ring-1 ring-inset ring-success-200 hover:bg-success-50" data-ui="draft-mark-done">
+                                                    <svg class="h-3.5 w-3.5" fill="none" viewBox="0 0 24 24" stroke-width="2.5" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" d="M4.5 12.75l6 6 9-13.5" /></svg>
+                                                    {{ __('meetings.mark_done') }}
+                                                </button>
+                                                <button type="button" wire:click="dismiss({{ $draft->id }})" class="text-xs text-gray-500 hover:text-red-600">{{ __('meetings.dismiss') }}</button>
+                                            </div>
+                                        @elseif ($draft->status === 'done')
+                                            <button type="button" wire:click="undoDone({{ $draft->id }})" wire:confirm="{{ __('meetings.undo_done_confirm') }}" class="text-xs text-gray-500 hover:text-primary-700" data-ui="draft-undo-done">{{ __('meetings.undo_done') }}</button>
                                         @elseif ($draft->status === 'dismissed')
                                             <button type="button" wire:click="restore({{ $draft->id }})" class="text-xs text-primary-600 hover:text-primary-800">{{ __('meetings.restore') }}</button>
                                         @endif

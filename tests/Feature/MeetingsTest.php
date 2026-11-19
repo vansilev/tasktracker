@@ -614,4 +614,93 @@ class MeetingsTest extends TestCase
     {
         return [$pair[0]?->id, $pair[1]];
     }
+
+    public function test_item_is_ticked_done_without_a_task_and_can_be_unticked(): void
+    {
+        $dept = $this->createDepartment();
+        $role = $this->createRoleWithPermissions([...$this->defaultPermissions(), 'view_meetings'], [$dept->id]);
+        $participant = $this->createUserInDepartment($dept, 'Sergey Salamaha', role: $role);
+        $meeting = $this->meeting(['analyzed_at' => now()]);
+        $draft = MeetingTaskDraft::query()->create(['meeting_id' => $meeting->id, 'title' => 'Поправить подпись в письме', 'assignment_reason' => 'named']);
+
+        Volt::actingAs($participant)->test('pages.meetings.show', ['meeting' => $meeting])
+            ->assertSee('data-ui="draft-mark-done"', false)
+            ->call('markDone', $draft->id)
+            ->assertSet('selected', [])
+            ->assertSee('Сделано — Sergey Salamaha', false)
+            ->assertSee('Сделано 1 из 1');
+
+        $draft->refresh();
+        $this->assertSame([MeetingTaskDraft::STATUS_DONE, $participant->id, null], [$draft->status, $draft->done_by, $draft->task_id]);
+        $this->assertNotNull($draft->done_at);
+        $this->assertTrue(AuditLog::query()->where('action', 'meeting.item_done')->where('actor_id', $participant->id)->exists());
+        $this->assertSame(0, Task::query()->count());
+
+        $this->actingAs($participant)->get('/meetings')->assertSee('сделано: 1');
+
+        // A done item can no longer become a tracker task.
+        $refused = false;
+        try {
+            app(MeetingTaskCreator::class)->create($participant, $draft, $this->createCategory()->id);
+        } catch (ValidationException) {
+            $refused = true;
+        }
+        $this->assertTrue($refused);
+
+        Volt::actingAs($participant)->test('pages.meetings.show', ['meeting' => $meeting])
+            ->call('undoDone', $draft->id);
+        $draft->refresh();
+        $this->assertSame([MeetingTaskDraft::STATUS_DRAFT, null, null], [$draft->status, $draft->done_by, $draft->done_at]);
+        $this->assertTrue(AuditLog::query()->where('action', 'meeting.item_undone')->exists());
+    }
+
+    public function test_created_item_shows_the_live_status_of_its_tracker_task(): void
+    {
+        $dept = $this->createDepartment();
+        $admin = $this->createUserInDepartment($dept, 'Admin', SystemType::Admin);
+        $doer = $this->createUserInDepartment($dept, 'Doer');
+        $category = $this->createCategory();
+        $meeting = $this->meeting(['analyzed_at' => now()]);
+        $draft = MeetingTaskDraft::query()->create(['meeting_id' => $meeting->id, 'title' => 'Сделать отчёт', 'assignment_reason' => 'named', 'assignee_id' => $doer->id]);
+        $task = app(MeetingTaskCreator::class)->create($admin, $draft, $category->id);
+
+        Volt::actingAs($admin)->test('pages.meetings.show', ['meeting' => $meeting])
+            ->assertSee('Задача: '.\App\Enums\TaskStatus::New->label())
+            ->assertSee('Сделано 0 из 1')
+            ->assertDontSee('data-ui="draft-mark-done"', false);
+
+        $task->forceFill(['status' => \App\Enums\TaskStatus::Completed, 'completed_at' => now(), 'closed_by' => $doer->id])->save();
+
+        Volt::actingAs($admin)->test('pages.meetings.show', ['meeting' => $meeting])
+            ->assertSee('Задача: '.\App\Enums\TaskStatus::Completed->label())
+            ->assertSee('Сделано — Doer', false)
+            ->assertSee('Сделано 1 из 1');
+        $this->actingAs($admin)->get('/meetings')->assertSee('сделано: 1');
+
+        // Reopened in the tracker → no longer counted as done.
+        $task->forceFill(['status' => \App\Enums\TaskStatus::InProgress, 'completed_at' => null])->save();
+        $this->assertFalse($draft->fresh()->isDone());
+        $this->actingAs($admin)->get('/meetings')->assertDontSee('сделано: 1');
+    }
+
+    public function test_only_open_items_can_be_ticked_and_only_done_items_unticked(): void
+    {
+        $dept = $this->createDepartment();
+        $admin = $this->createUserInDepartment($dept, 'Admin', SystemType::Admin);
+        $meeting = $this->meeting();
+        $dismissed = MeetingTaskDraft::query()->create(['meeting_id' => $meeting->id, 'title' => 'X', 'assignment_reason' => 'named', 'status' => 'dismissed']);
+        $open = MeetingTaskDraft::query()->create(['meeting_id' => $meeting->id, 'title' => 'Y', 'assignment_reason' => 'named']);
+
+        foreach ([['undoDone', $open], ['markDone', $dismissed]] as [$method, $draft]) {
+            $missing = false;
+            try {
+                Volt::actingAs($admin)->test('pages.meetings.show', ['meeting' => $meeting])->call($method, $draft->id);
+            } catch (\Illuminate\Database\Eloquent\ModelNotFoundException) {
+                $missing = true;
+            }
+            $this->assertTrue($missing, $method);
+        }
+        $this->assertSame(['draft', 'dismissed'], [$open->fresh()->status, $dismissed->fresh()->status]);
+    }
 }
+

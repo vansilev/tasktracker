@@ -18,6 +18,11 @@ new #[Layout('components.tasks-layout')] class extends Component
             ->withCount([
                 'drafts as open_drafts' => fn ($q) => $q->where('status', MeetingTaskDraft::STATUS_DRAFT),
                 'drafts as created_tasks' => fn ($q) => $q->where('status', MeetingTaskDraft::STATUS_CREATED),
+                // Task 480: ticked here, or the tracker task is completed.
+                'drafts as done_items' => fn ($q) => $q->where(fn ($q) => $q
+                    ->where('status', MeetingTaskDraft::STATUS_DONE)
+                    ->orWhere(fn ($q) => $q->where('status', MeetingTaskDraft::STATUS_CREATED)
+                        ->whereHas('task', fn ($t) => $t->where('status', \App\Enums\TaskStatus::Completed->value)))),
             ])
             ->orderByDesc('started_at')
             ->limit(100)
@@ -103,7 +108,10 @@ new #[Layout('components.tasks-layout')] class extends Component
                                 @if ($m->created_tasks > 0)
                                     <x-pill color="green">{{ __('meetings.created_count', ['count' => $m->created_tasks]) }}</x-pill>
                                 @endif
-                                @if ($m->open_drafts === 0 && $m->created_tasks === 0)
+                                @if ($m->done_items > 0)
+                                    <x-pill color="green">{{ __('meetings.done_items_count', ['count' => $m->done_items]) }}</x-pill>
+                                @endif
+                                @if ($m->open_drafts === 0 && $m->created_tasks === 0 && $m->done_items === 0)
                                     <x-pill>{{ __('meetings.analyzed') }}</x-pill>
                                 @endif
                             @else

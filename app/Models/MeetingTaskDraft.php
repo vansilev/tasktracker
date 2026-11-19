@@ -14,6 +14,9 @@ class MeetingTaskDraft extends Model
 
     public const STATUS_DISMISSED = 'dismissed';
 
+    /** Ticked as done right in the meeting, no tracker task (task 480). */
+    public const STATUS_DONE = 'done';
+
     protected $attributes = [
         'status' => self::STATUS_DRAFT,
     ];
@@ -35,6 +38,8 @@ class MeetingTaskDraft extends Model
         'status',
         'task_id',
         'created_by',
+        'done_by',
+        'done_at',
         'sort_order',
     ];
 
@@ -43,6 +48,7 @@ class MeetingTaskDraft extends Model
         return [
             'deadline' => 'date',
             'start_seconds' => 'float',
+            'done_at' => 'datetime',
         ];
     }
 
@@ -69,5 +75,24 @@ class MeetingTaskDraft extends Model
     public function task(): BelongsTo
     {
         return $this->belongsTo(Task::class);
+    }
+
+    public function doneBy(): BelongsTo
+    {
+        return $this->belongsTo(User::class, 'done_by');
+    }
+
+    /**
+     * Whether the item is finished: ticked here, or its tracker task is completed.
+     * The tracker task is the source of truth for created items.
+     */
+    public function isDone(): bool
+    {
+        if ($this->status === self::STATUS_DONE) {
+            return true;
+        }
+
+        return $this->status === self::STATUS_CREATED
+            && $this->task?->status === \App\Enums\TaskStatus::Completed;
     }
 }

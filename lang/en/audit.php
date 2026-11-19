@@ -26,6 +26,8 @@ return [
         'meeting.access_changed' => 'Meeting access changed',
         'meeting.viewer_added' => 'Meeting access granted',
         'meeting.viewer_removed' => 'Meeting access removed',
+        'meeting.item_done' => 'Meeting item marked done',
+        'meeting.item_undone' => 'Meeting item done mark removed',
         'notifications.enabled_by_admin' => 'Telegram notifications switched on by an administrator',
         'telegram.action' => 'Action through the Telegram bot',
         'telegram.linked' => 'Telegram linked',

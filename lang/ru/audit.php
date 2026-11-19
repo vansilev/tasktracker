@@ -26,6 +26,8 @@ return [
         'meeting.access_changed' => 'Изменён доступ к встрече',
         'meeting.viewer_added' => 'Открыт доступ к встрече',
         'meeting.viewer_removed' => 'Закрыт доступ к встрече',
+        'meeting.item_done' => 'Пункт встречи отмечен сделанным',
+        'meeting.item_undone' => 'Снята отметка «Сделано» с пункта встречи',
         'notifications.enabled_by_admin' => 'Уведомления в Telegram включены администратором',
         'telegram.action' => 'Действие через Telegram-бота',
         'telegram.linked' => 'Привязан Telegram',
