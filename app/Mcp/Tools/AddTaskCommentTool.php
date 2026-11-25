@@ -13,7 +13,7 @@ use Laravel\Mcp\Server\Attributes\Name;
 use Laravel\Mcp\Server\Tool;
 
 #[Name('add_comment')]
-#[Description('Add a plain-text comment to a task. Mentions like @name work. Only when the user asked to comment.')]
+#[Description('Add a plain-text comment to a task. To mention someone, write @ and their full name without spaces (@СвитенкоНаталья) or their e-mail login (@login); "@Свитенко Наталья" with a space mentions nobody. Only when the user asked to comment.')]
 class AddTaskCommentTool extends Tool
 {
     public function handle(Request $request, TaskApiService $api): ResponseFactory
@@ -31,7 +31,7 @@ class AddTaskCommentTool extends Tool
     {
         return [
             'number' => $schema->integer()->description('Public task number.')->required(),
-            'body' => $schema->string()->description('Comment text.')->required(),
+            'body' => $schema->string()->description('Comment text. Mentions: @FullNameWithoutSpaces or @emailLogin.')->required(),
         ];
     }
 }

@@ -145,7 +145,7 @@ class TaskApiService
      */
     public function comment(User $user, int $number, string $body): array
     {
-        $task = $this->query->findByNumber($user, $number);
+        $task = $this->query->findAccessibleByNumber($user, $number);
         $comment = $this->tasks->addComment($task, $user, $body, ContentSource::PlainText);
 
         return $this->presenter->comment($comment);
@@ -163,7 +163,7 @@ class TaskApiService
             ]);
         }
 
-        $task = $this->query->findByNumber($user, $number);
+        $task = $this->query->findAccessibleByNumber($user, $number);
 
         try {
             $this->workflow->transition($task, $user, $to, $comment, ContentSource::PlainText, $postponedUntil);

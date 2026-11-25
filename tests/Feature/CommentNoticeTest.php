@@ -12,6 +12,7 @@ use App\Models\Task;
 use App\Models\TaskComment;
 use App\Models\User;
 use App\Models\UserNotificationPreference;
+use App\Notifications\TaskCommentedNotification;
 use App\Services\CommentNoticeSender;
 use App\Services\SettingsService;
 use App\Services\TaskDigestService;
@@ -21,6 +22,7 @@ use App\Support\TaskDigestFormatter;
 use Carbon\Carbon;
 use Illuminate\Http\Client\Request as HttpRequest;
 use Illuminate\Support\Facades\Http;
+use Laravel\Sanctum\Sanctum;
 use Tests\Support\CreatesTaskTrackerFixtures;
 use Tests\TestCase;
 
@@ -116,6 +118,31 @@ class CommentNoticeTest extends TestCase
         // A second run sends nothing again.
         app(CommentNoticeSender::class)->run();
         $this->assertCount(1, $this->sentTo($this->max));
+    }
+
+    public function test_a_comment_posted_through_the_api_reaches_the_participants_like_one_from_the_site(): void
+    {
+        Sanctum::actingAs($this->initiator);
+        $this->postJson('/api/v1/tasks/'.$this->task->number.'/comments', ['body' => 'Статус через API'])
+            ->assertCreated();
+
+        $this->assertEqualsCanonicalizing(
+            [[$this->assignee->id, 'assignee'], [$this->watcher->id, 'watcher']],
+            CommentNotice::query()->get()->map(fn (CommentNotice $notice) => [$notice->user_id, $notice->role])->all(),
+        );
+        // The bell as well, not only Telegram.
+        $this->assertDatabaseHas('notifications', ['notifiable_id' => $this->assignee->id, 'type' => TaskCommentedNotification::class]);
+        $this->assertDatabaseHas('notifications', ['notifiable_id' => $this->watcher->id, 'type' => TaskCommentedNotification::class]);
+
+        app(CommentNoticeSender::class)->run();
+        $this->assertStringContainsString('Статус через API', $this->sentTo($this->assignee)[0]['text']);
+        $this->assertCount(1, $this->sentTo($this->watcher));
+        $this->assertSame([], $this->sentTo($this->initiator));
+
+        // A mention in plain text: the full name without spaces.
+        $this->postJson('/api/v1/tasks/'.$this->task->number.'/comments', ['body' => '@Max посмотрите'])
+            ->assertCreated();
+        $this->assertDatabaseHas('comment_notices', ['user_id' => $this->max->id, 'kind' => CommentNotice::KIND_MENTION]);
     }
 
     public function test_initiator_gets_the_comment_as_initiator_and_self_mention_is_ignored(): void
