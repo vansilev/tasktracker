@@ -38,7 +38,8 @@ Route::middleware(['auth', 'verified'])->group(function () {
     // each page also checks that the person may see that meeting.
     Route::middleware(EnsureCanViewMeetings::class)->group(function () {
         Volt::route('meetings', 'pages.meetings.index')->name('meetings.index');
-        Volt::route('meetings/{meeting}', 'pages.meetings.show')->name('meetings.show');
+        // A deleted meeting still opens (links in tasks point to it), with a «deleted» note.
+        Volt::route('meetings/{meeting}', 'pages.meetings.show')->name('meetings.show')->withTrashed();
     });
 
     Route::middleware('billing')->group(function () {

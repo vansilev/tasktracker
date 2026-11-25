@@ -71,12 +71,41 @@ new #[Layout('components.tasks-layout')] class extends Component
             'users' => $people->users()->groupBy(fn (User $u) => $u->department?->name ?? '—')->sortKeys(),
             'categories' => Category::query()->where('is_active', true)->orderBy('name')->get(['id', 'name']),
             'isAdmin' => auth()->user()->isAdmin(),
+            'canManage' => auth()->user()->hasPermission(\App\Enums\Permission::ManageMeetings),
             'viewers' => auth()->user()->isAdmin() ? $this->meeting->viewers()->orderBy('name')->get() : collect(),
             'accessWho' => auth()->user()->isAdmin() ? $this->whoHasAccess($people) : [],
             'colours' => $colours,
             'blocks' => $blocks,
             'speakerUsers' => collect($participants)->filter(fn ($p) => $p['speaker'])->mapWithKeys(fn ($p) => [$p['speaker'] => $p['user']?->name ?? ($p['external'] ? __('meetings.external') : null)]),
         ];
+    }
+
+    /** Task 480: a duplicate or unwanted meeting goes away; its tracker tasks stay. */
+    public function deleteMeeting(\App\Services\AuditLogService $audit): void
+    {
+        abort_unless(auth()->user()->hasPermission(\App\Enums\Permission::ManageMeetings), 403);
+
+        if (! $this->meeting->trashed()) {
+            $this->meeting->forceFill(['deleted_by' => auth()->id()])->save();
+            $this->meeting->delete();
+            $audit->log('meeting.deleted', auth()->user(), $this->meeting, null, ['title' => $this->meeting->title]);
+        }
+
+        session()->flash('meetings_status', __('meetings.deleted_ok', ['title' => $this->meeting->title]));
+        $this->redirectRoute('meetings.index', navigate: true);
+    }
+
+    public function restoreMeeting(\App\Services\AuditLogService $audit): void
+    {
+        abort_unless(auth()->user()->hasPermission(\App\Enums\Permission::ManageMeetings), 403);
+
+        if ($this->meeting->trashed()) {
+            $this->meeting->deleted_by = null;
+            $this->meeting->restore();
+            $audit->log('meeting.restored', auth()->user(), $this->meeting, null, ['title' => $this->meeting->title]);
+        }
+
+        session()->flash('meeting_status', __('meetings.restored_ok'));
     }
 
     public function analyze(MeetingTaskExtractor $extractor): void
@@ -343,12 +372,27 @@ new #[Layout('components.tasks-layout')] class extends Component
             </p>
         </div>
         <div class="flex shrink-0 flex-wrap gap-2">
+            @if ($canManage && ! $meeting->trashed())
+                <x-button variant="secondary" size="sm" wire:click="deleteMeeting" wire:confirm="{{ __('meetings.delete_confirm') }}" data-ui="meeting-delete">
+                    <svg class="h-4 w-4" fill="none" viewBox="0 0 24 24" stroke-width="1.8" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" d="M14.74 9l-.346 9m-4.788 0L9.26 9m9.968-3.21c.342.052.682.107 1.022.166m-1.022-.165L18.16 19.673a2.25 2.25 0 01-2.244 2.077H8.084a2.25 2.25 0 01-2.244-2.077L4.772 5.79m14.456 0a48.108 48.108 0 00-3.478-.397m-12 .562c.34-.059.68-.114 1.022-.165m0 0a48.11 48.11 0 013.478-.397m7.5 0v-.916c0-1.18-.91-2.164-2.09-2.201a51.964 51.964 0 00-3.32 0c-1.18.037-2.09 1.022-2.09 2.201v.916m7.5 0a48.667 48.667 0 00-7.5 0" /></svg>
+                    {{ __('meetings.delete') }}
+                </x-button>
+            @endif
             <a href="{{ $meeting->firefliesUrl() }}" target="_blank" rel="noopener" class="inline-flex items-center gap-1.5 rounded-lg border border-gray-200 bg-surface px-3 py-1.5 text-sm text-gray-700 hover:bg-gray-50">
                 <svg class="h-4 w-4" fill="none" viewBox="0 0 24 24" stroke-width="1.8" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" d="M5.25 5.653c0-.856.917-1.398 1.667-.986l11.54 6.347a1.125 1.125 0 010 1.972l-11.54 6.347a1.125 1.125 0 01-1.667-.986V5.653z" /></svg>
                 {{ __('meetings.open_fireflies') }}
             </a>
         </div>
     </div>
+
+    @if ($meeting->trashed())
+        <div class="flex flex-col gap-2 rounded-lg border border-amber-200 bg-amber-50 px-4 py-2 text-sm text-amber-900 sm:flex-row sm:items-center sm:justify-between" data-ui="meeting-deleted">
+            <span>{{ __('meetings.deleted_banner', ['name' => $meeting->deletedBy?->name ?? '—', 'date' => $meeting->deleted_at->timezone('Europe/Kyiv')->format('d.m.Y H:i')]) }}</span>
+            @if ($canManage)
+                <x-button variant="secondary" size="sm" wire:click="restoreMeeting" data-ui="meeting-restore">{{ __('meetings.restore_meeting') }}</x-button>
+            @endif
+        </div>
+    @endif
 
     @if (session('meeting_status'))
         <div class="rounded-lg border border-green-200 bg-green-50 px-4 py-2 text-sm text-green-800">{{ session('meeting_status') }}</div>

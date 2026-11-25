@@ -19,6 +19,7 @@ enum Permission: string
     case ManageBilling = 'manage_billing';
     case KommoRead = 'kommo_read';
     case ViewMeetings = 'view_meetings';
+    case ManageMeetings = 'manage_meetings';
 
     public function label(): string
     {
@@ -38,6 +39,7 @@ enum Permission: string
             self::ManageBilling => __('permission.manage_billing'),
             self::KommoRead => __('permission.kommo_read'),
             self::ViewMeetings => __('permission.view_meetings'),
+            self::ManageMeetings => __('permission.manage_meetings'),
         };
     }
 

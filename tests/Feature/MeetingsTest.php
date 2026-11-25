@@ -499,9 +499,11 @@ class MeetingsTest extends TestCase
             }
             $id = $request['variables']['id'];
             $fetched[] = $id;
+            // One hour apart: different meetings of the same organizer are not copies of each other.
+            $hoursAgo = 1 + (int) array_search($id, $ids, true);
 
             return Http::response(['data' => ['transcript' => [
-                'id' => $id, 'title' => 'Meeting '.$id, 'date' => now()->subHour()->getTimestampMs(), 'duration' => 30,
+                'id' => $id, 'title' => 'Meeting '.$id, 'date' => now()->subHours($hoursAgo)->getTimestampMs(), 'duration' => 30,
                 'organizer_email' => 'assistant@tcsavant.com', 'meeting_link' => null,
                 'meeting_attendees' => [], 'sentences' => [['speaker_name' => 'A', 'text' => 'Привет', 'start_time' => 1, 'end_time' => 2]],
                 'summary' => ['keywords' => [], 'action_items' => null, 'overview' => null, 'short_summary' => $summary],
@@ -795,5 +797,233 @@ class MeetingsTest extends TestCase
             $this->assertTrue($missing, $method);
         }
         $this->assertSame(['draft', 'dismissed'], [$open->fresh()->status, $dismissed->fresh()->status]);
+    }
+
+    /**
+     * Fireflies answers for the given transcripts; the list call returns them all.
+     *
+     * @param  array<string, array<string, mixed>>  $transcripts  id → fields over the defaults
+     * @param  list<string>  $fetched
+     */
+    private function fakeFirefliesTranscripts(array $transcripts, array &$fetched): void
+    {
+        config(['services.fireflies.api_key' => 'test']);
+        Http::fake(['api.fireflies.ai/*' => function ($request) use ($transcripts, &$fetched) {
+            if (str_contains($request['query'], 'transcripts(')) {
+                return Http::response(['data' => ['transcripts' => array_map(fn ($id) => ['id' => $id, 'title' => $id, 'date' => 1], array_keys($transcripts))]]);
+            }
+            $id = $request['variables']['id'];
+            $fetched[] = $id;
+            if (! isset($transcripts[$id])) {
+                return Http::response(['data' => ['transcript' => null]]);
+            }
+
+            return Http::response(['data' => ['transcript' => array_merge([
+                'id' => $id, 'title' => 'Meeting '.$id, 'date' => now()->subHour()->getTimestampMs(), 'duration' => 30,
+                'organizer_email' => 'assistant@tcsavant.com', 'meeting_link' => null, 'meeting_attendees' => [],
+                'sentences' => [['speaker_name' => 'A', 'text' => 'Привет', 'start_time' => 1, 'end_time' => 2]],
+                'summary' => ['keywords' => [], 'action_items' => null, 'overview' => null, 'short_summary' => 'Коротко'],
+            ], $transcripts[$id])]]);
+        }]);
+    }
+
+    public function test_copy_recorded_by_another_account_is_not_imported_and_not_fetched_again(): void
+    {
+        $fetched = [];
+        $start = now()->subHour()->startOfMinute();
+        $this->fakeFirefliesTranscripts([
+            'ours' => ['date' => $start->getTimestampMs(), 'meeting_attendees' => [['email' => 'rop@tcsavant.com', 'name' => null, 'displayName' => null]]],
+            // The same meeting from Natalia's account: started a minute later, no attendees, another title.
+            'hers' => ['date' => $start->copy()->addMinute()->getTimestampMs(), 'title' => 'Обновление процессов'],
+            'other' => ['date' => $start->copy()->subHours(3)->getTimestampMs()],
+        ], $fetched);
+
+        $this->artisan('meetings:import --new-only')->expectsOutput('New meetings: 2')->assertSuccessful();
+
+        $ours = Meeting::query()->where('fireflies_id', 'ours')->firstOrFail();
+        $this->assertSame(['hers'], $ours->twin_fireflies_ids);
+        $this->assertFalse(Meeting::withTrashed()->where('fireflies_id', 'hers')->exists());
+
+        // Next run: the copy is known and not fetched again.
+        $fetched = [];
+        $this->artisan('meetings:import --new-only')->assertSuccessful();
+        $this->assertSame([], $fetched);
+    }
+
+    public function test_copy_is_recognised_by_organizer_attendee_or_two_speakers_not_by_time_alone(): void
+    {
+        $start = now()->subDay()->setTime(15, 0);
+        $existing = $this->meeting(['fireflies_id' => 'first', 'started_at' => $start]);
+        $fetched = [];
+        $speakers = [
+            ['speaker_name' => 'Natalia Svitenko', 'text' => 'Да', 'start_time' => 1, 'end_time' => 2],
+            ['speaker_name' => 'Сергій Саламаха', 'text' => 'Нет', 'start_time' => 3, 'end_time' => 4],
+        ];
+        $at = fn (int $minutes) => $start->copy()->addMinutes($minutes)->getTimestampMs();
+        $this->fakeFirefliesTranscripts([
+            'by-organizer' => ['date' => $at(2), 'organizer_email' => ' Organizer@tcsavant.com'],
+            'by-attendee' => ['date' => $at(-3), 'organizer_email' => null, 'meeting_attendees' => [['email' => 'SERGEY.SALAMAHA@tcsavant.com']]],
+            'by-speakers' => ['date' => $at(4), 'organizer_email' => null, 'sentences' => $speakers],
+            'same-time-other-people' => ['date' => $at(0), 'organizer_email' => 'someone@else.com'],
+            'too-late' => ['date' => $at(6), 'organizer_email' => 'organizer@tcsavant.com'],
+        ], $fetched);
+        $importer = app(MeetingImporter::class);
+
+        foreach (['by-organizer', 'by-attendee', 'by-speakers'] as $id) {
+            $this->assertSame($existing->id, $importer->import($id)->id, $id);
+        }
+        $this->assertNotSame($existing->id, $importer->import('same-time-other-people')->id);
+        $this->assertNotSame($existing->id, $importer->import('too-late')->id);
+        $this->assertSame(['by-organizer', 'by-attendee', 'by-speakers'], $existing->fresh()->twin_fireflies_ids);
+        $this->assertSame(3, Meeting::query()->count());
+    }
+
+    public function test_deleted_meeting_leaves_the_list_stays_deleted_on_import_and_can_be_restored(): void
+    {
+        $dept = $this->createDepartment();
+        $admin = $this->createUserInDepartment($dept, 'Admin', SystemType::Admin);
+        $meeting = $this->meeting(['fireflies_id' => 'dup', 'title' => 'Дубль встречи', 'summary' => 'Готово']);
+        $kept = $this->meeting(['title' => 'Оставить', 'started_at' => '2026-11-01 10:00:00']);
+        $draft = MeetingTaskDraft::query()->create(['meeting_id' => $meeting->id, 'title' => 'Пункт', 'status' => MeetingTaskDraft::STATUS_DRAFT, 'assignment_reason' => 'speaker', 'sort_order' => 1]);
+
+        Volt::actingAs($admin)->test('pages.meetings.show', ['meeting' => $meeting])
+            ->assertSee(__('meetings.delete'))
+            ->call('deleteMeeting')
+            ->assertRedirect(route('meetings.index'));
+
+        $meeting = Meeting::withTrashed()->findOrFail($meeting->id);
+        $this->assertTrue($meeting->trashed());
+        $this->assertSame($admin->id, $meeting->deleted_by);
+        $this->assertTrue(MeetingTaskDraft::query()->whereKey($draft->id)->exists());
+        $this->assertTrue(AuditLog::query()->where('action', 'meeting.deleted')->where('entity_id', $meeting->id)->exists());
+        $this->actingAs($admin)->get('/meetings')->assertOk()->assertSee('Оставить')->assertDontSee(route('meetings.show', $meeting), false);
+
+        // The schedule does not bring it back, and does not even fetch it.
+        $fetched = [];
+        $this->fakeFireflies(['dup'], $fetched);
+        $this->artisan('meetings:import --new-only')->assertSuccessful();
+        $this->assertSame([], $fetched);
+        $this->assertTrue($meeting->fresh()->trashed());
+
+        // Links from tasks still open it, with a note; restoring puts it back.
+        $this->actingAs($admin)->get('/meetings/'.$meeting->id)->assertOk()->assertSee('Дубль встречи')->assertSee(__('meetings.restore_meeting'));
+        Volt::actingAs($admin)->test('pages.meetings.show', ['meeting' => $meeting])
+            ->assertDontSee(__('meetings.delete'))
+            ->call('restoreMeeting')
+            ->assertSee(__('meetings.restored_ok'));
+        $this->assertFalse($meeting->fresh()->trashed());
+        $this->assertNull($meeting->fresh()->deleted_by);
+        $this->actingAs($admin)->get('/meetings')->assertSee(route('meetings.show', $meeting), false);
+    }
+
+    public function test_deleting_and_loading_meetings_needs_the_manage_meetings_permission(): void
+    {
+        $dept = $this->createDepartment();
+        $viewer = $this->createRoleWithPermissions([...$this->defaultPermissions(), 'view_meetings'], [$dept->id]);
+        $manager = $this->createRoleWithPermissions([...$this->defaultPermissions(), 'view_meetings', 'manage_meetings'], [$dept->id]);
+        $participant = $this->createUserInDepartment($dept, 'Sergey Salamaha', role: $viewer);
+        $meeting = $this->meeting();
+
+        Volt::actingAs($participant)->test('pages.meetings.show', ['meeting' => $meeting])
+            ->assertDontSee(__('meetings.delete'))
+            ->call('deleteMeeting')
+            ->assertForbidden();
+        Volt::actingAs($participant)->test('pages.meetings.index')
+            ->assertDontSee(__('meetings.import_link'))
+            ->set('link', 'abcdefghijkl')
+            ->call('importLink')
+            ->assertForbidden();
+        $this->assertFalse($meeting->fresh()->trashed());
+
+        // Not an admin, but the role lets them clean up and load meetings.
+        $viewer->syncPermissions([...$this->defaultPermissions(), 'view_meetings', 'manage_meetings']);
+        $participant = $participant->fresh();
+        Volt::actingAs($participant)->test('pages.meetings.index')->assertSee(__('meetings.import_link'))->assertSee(__('meetings.import'));
+        Volt::actingAs($participant)->test('pages.meetings.show', ['meeting' => $meeting])->call('deleteMeeting')->assertRedirect(route('meetings.index'));
+        $this->assertTrue($meeting->fresh()->trashed());
+        $this->assertNotNull($manager);
+    }
+
+    public function test_meeting_is_loaded_by_link_and_drafted_at_once(): void
+    {
+        config(['services.openai.api_key' => 'test']);
+        Bus::fake();
+        $dept = $this->createDepartment();
+        $admin = $this->createUserInDepartment($dept, 'Admin', SystemType::Admin);
+        $fetched = [];
+        $this->fakeFirefliesTranscripts(['01M83TN6RVB8YEVDR55JH9N3KX' => ['title' => 'Пропущенная встреча']], $fetched);
+
+        Volt::actingAs($admin)->test('pages.meetings.index')
+            ->set('link', 'https://app.fireflies.ai/view/Propushchennaya-vstrecha::01M83TN6RVB8YEVDR55JH9N3KX?ref=share')
+            ->call('importLink')
+            ->assertHasNoErrors();
+
+        $meeting = Meeting::query()->where('fireflies_id', '01M83TN6RVB8YEVDR55JH9N3KX')->firstOrFail();
+        $this->assertSame('Пропущенная встреча', $meeting->title);
+        $this->assertTrue($meeting->isBeingAnalyzed());
+        Bus::assertDispatchedAfterResponse(AnalyzeMeeting::class, fn ($job) => $job->meetingId === $meeting->id);
+        $this->assertTrue(AuditLog::query()->where('action', 'meeting.imported_by_hand')->where('entity_id', $meeting->id)->exists());
+    }
+
+    public function test_link_import_answers_for_bad_links_copies_and_deleted_meetings(): void
+    {
+        Bus::fake();
+        $dept = $this->createDepartment();
+        $admin = $this->createUserInDepartment($dept, 'Admin', SystemType::Admin);
+        $start = now()->subDay()->setTime(15, 0);
+        $existing = $this->meeting(['fireflies_id' => 'kept', 'started_at' => $start]);
+        $deleted = $this->meeting(['fireflies_id' => 'goneMeeting', 'title' => 'Удалённая', 'started_at' => $start->copy()->subDays(2)]);
+        $deleted->delete();
+        $fetched = [];
+        $this->fakeFirefliesTranscripts([
+            'twinOfKept' => ['date' => $start->getTimestampMs(), 'organizer_email' => 'organizer@tcsavant.com'],
+            'goneMeeting' => ['date' => $start->copy()->subDays(2)->getTimestampMs(), 'title' => 'Удалённая', 'organizer_email' => 'organizer@tcsavant.com'],
+        ], $fetched);
+        $page = fn () => Volt::actingAs($admin)->test('pages.meetings.index');
+
+        $page()->set('link', 'https://evil.example.com/view/abcdefghijkl')->call('importLink')->assertHasErrors('link');
+        $page()->set('link', 'не ссылка')->call('importLink')->assertHasErrors('link');
+        $this->assertSame([], $fetched);
+
+        // A copy of a meeting that is here opens that meeting instead of adding another.
+        $page()->set('link', 'twinOfKept')->call('importLink')->assertRedirect(route('meetings.show', $existing));
+        $this->assertSame(2, Meeting::withTrashed()->count());
+        $this->assertSame(__('meetings.import_link_twin'), session('meeting_status'));
+
+        // Loading a deleted meeting by hand brings it back.
+        $page()->set('link', 'https://app.fireflies.ai/view/goneMeeting')->call('importLink')->assertRedirect(route('meetings.show', $deleted));
+        $this->assertFalse($deleted->fresh()->trashed());
+        $this->assertSame(__('meetings.import_link_restored'), session('meeting_status'));
+    }
+
+    public function test_deleted_copy_does_not_stop_loading_the_other_one_by_hand(): void
+    {
+        Bus::fake();
+        $dept = $this->createDepartment();
+        $admin = $this->createUserInDepartment($dept, 'Admin', SystemType::Admin);
+        $start = now()->subDay()->setTime(15, 0);
+        $this->meeting(['fireflies_id' => 'empty-copy', 'started_at' => $start])->delete();
+        $fetched = [];
+        $this->fakeFirefliesTranscripts(['fullCopy01' => ['date' => $start->getTimestampMs(), 'organizer_email' => 'organizer@tcsavant.com']], $fetched);
+
+        // The schedule takes it for a copy of the deleted one and leaves it out.
+        $this->artisan('meetings:import --new-only')->doesntExpectOutputToContain('New meetings')->assertSuccessful();
+        $this->assertSame(0, Meeting::query()->count());
+
+        // By hand it is loaded: the person deleted the other copy on purpose.
+        Volt::actingAs($admin)->test('pages.meetings.index')->set('link', 'fullCopy01')->call('importLink');
+        $this->assertTrue(Meeting::query()->where('fireflies_id', 'fullCopy01')->exists());
+    }
+
+    public function test_fireflies_id_is_taken_from_a_pasted_link(): void
+    {
+        $id = '01M83TN6RVB8YEVDR55JH9N3KX';
+        $this->assertSame($id, MeetingImporter::idFromLink("https://app.fireflies.ai/view/Status-podgotovki::{$id}"));
+        $this->assertSame($id, MeetingImporter::idFromLink("  https://app.fireflies.ai/view/{$id}?t=12.5#x "));
+        $this->assertSame($id, MeetingImporter::idFromLink("https://app.fireflies.ai/view/%D0%A1%D1%82%D0%B0%D1%82%D1%83%D1%81::{$id}"));
+        $this->assertSame($id, MeetingImporter::idFromLink($id));
+        $this->assertNull(MeetingImporter::idFromLink("https://fireflies.ai.evil.com/view/{$id}"));
+        $this->assertNull(MeetingImporter::idFromLink(''));
+        $this->assertNull(MeetingImporter::idFromLink('short'));
     }
 }
