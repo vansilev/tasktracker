@@ -9,6 +9,7 @@ use App\Models\Department;
 use App\Models\Task;
 use App\Models\User;
 use Illuminate\Auth\AuthenticationException;
+use Illuminate\Http\UploadedFile;
 use Illuminate\Support\Facades\Validator;
 use Illuminate\Validation\ValidationException;
 use InvalidArgumentException;
@@ -20,6 +21,7 @@ class TaskApiService
         private TaskPresenter $presenter,
         private TaskService $tasks,
         private TaskWorkflowService $workflow,
+        private TaskAttachmentService $attachments,
     ) {}
 
     public function actor(?User $user): User
@@ -149,6 +151,24 @@ class TaskApiService
         $comment = $this->tasks->addComment($task, $user, $body, ContentSource::PlainText);
 
         return $this->presenter->comment($comment);
+    }
+
+    /**
+     * @return array<string, mixed>
+     */
+    public function attach(User $user, int $number, UploadedFile $file): array
+    {
+        $task = $this->query->findAccessibleByNumber($user, $number);
+        $attachment = $this->attachments->store($task, $user, $file);
+
+        return [
+            'id' => $attachment->id,
+            'filename' => $attachment->filename,
+            'mime' => $attachment->mime,
+            'size' => $attachment->size,
+            'comment_id' => $attachment->comment_id,
+            'download_url' => route('tasks.attachments.download', $attachment),
+        ];
     }
 
     /**

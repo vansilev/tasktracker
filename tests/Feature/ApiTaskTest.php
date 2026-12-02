@@ -4,7 +4,10 @@ namespace Tests\Feature;
 
 use App\Enums\SystemType;
 use App\Enums\TaskStatus;
+use App\Models\TaskAttachment;
 use App\Models\User;
+use Illuminate\Http\UploadedFile;
+use Illuminate\Support\Facades\Storage;
 use Laravel\Sanctum\Sanctum;
 use Tests\Support\CreatesTaskTrackerFixtures;
 use Tests\TestCase;
@@ -115,6 +118,60 @@ class ApiTaskTest extends TestCase
         $this->postJson('/api/v1/tasks/'.$number.'/transition', [
             'status' => 'in_progress',
         ])->assertOk()->assertJsonPath('data.status', TaskStatus::InProgress->value);
+    }
+
+    public function test_upload_attachment_via_api(): void
+    {
+        Storage::fake('attachments');
+
+        $dept = $this->createDepartment();
+        $other = $this->createDepartment('Other');
+        $role = $this->createRoleWithPermissions($this->defaultPermissions(), [$dept->id]);
+        $initiator = $this->createUserInDepartment($dept, 'Initiator', role: $role);
+        $assignee = $this->createUserInDepartment($dept, 'Assignee', role: $role);
+        $outsider = $this->createUserInDepartment($other, 'Outsider', role: $this->createRoleWithPermissions($this->defaultPermissions(), [$other->id]));
+        $task = $this->createTask($initiator, $assignee, $this->createCategory());
+        $xlsx = 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';
+
+        $this->postJson('/api/v1/tasks/'.$task->number.'/attachments', [
+            'file' => UploadedFile::fake()->create('report.xlsx', 20, $xlsx),
+        ])->assertUnauthorized();
+
+        Sanctum::actingAs($assignee);
+        $response = $this->post('/api/v1/tasks/'.$task->number.'/attachments', [
+            'file' => UploadedFile::fake()->create('report.xlsx', 20, $xlsx),
+        ], ['Accept' => 'application/json']);
+
+        $response->assertCreated()
+            ->assertJsonPath('data.filename', 'report.xlsx')
+            ->assertJsonPath('data.mime', $xlsx)
+            ->assertJsonPath('data.comment_id', null);
+        $id = $response->json('data.id');
+        $this->assertStringEndsWith('/tasks/attachments/'.$id.'/download', $response->json('data.download_url'));
+
+        $stored = TaskAttachment::query()->findOrFail($id);
+        $this->assertSame($task->id, $stored->task_id);
+        $this->assertSame($assignee->id, $stored->uploaded_by);
+        Storage::disk('attachments')->assertExists($stored->path);
+
+        $this->getJson('/api/v1/tasks/'.$task->number)
+            ->assertOk()
+            ->assertJsonPath('data.attachments.0.filename', 'report.xlsx')
+            ->assertJsonPath('data.history.0.new', 'report.xlsx');
+
+        $this->post('/api/v1/tasks/'.$task->number.'/attachments', [
+            'file' => UploadedFile::fake()->create('run.sh', 1, 'application/x-sh'),
+        ], ['Accept' => 'application/json'])->assertUnprocessable()->assertJsonValidationErrors('file');
+
+        $this->postJson('/api/v1/tasks/'.$task->number.'/attachments', [])
+            ->assertUnprocessable()->assertJsonValidationErrors('file');
+
+        Sanctum::actingAs($outsider);
+        $this->post('/api/v1/tasks/'.$task->number.'/attachments', [
+            'file' => UploadedFile::fake()->create('report.xlsx', 20, $xlsx),
+        ], ['Accept' => 'application/json'])->assertNotFound();
+
+        $this->assertSame(1, TaskAttachment::query()->where('task_id', $task->id)->count());
     }
 
     public function test_admin_can_filter_by_search(): void
