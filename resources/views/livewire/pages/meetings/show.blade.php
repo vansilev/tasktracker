@@ -24,6 +24,9 @@ new #[Layout('components.tasks-layout')] class extends Component
 
     public ?int $categoryId = null;
 
+    /** The draft opened in the side window. */
+    public ?int $peekId = null;
+
     public function mount(Meeting $meeting, MeetingPeople $people): void
     {
         abort_unless($people->canView(auth()->user(), $meeting), 403);
@@ -36,7 +39,7 @@ new #[Layout('components.tasks-layout')] class extends Component
 
     public function with(MeetingPeople $people): array
     {
-        $drafts = $this->meeting->drafts()->with(['assignee.department', 'task', 'mentionedUser'])->get();
+        $drafts = $this->meeting->drafts()->with(['assignee.department', 'task.closedBy', 'task.assignee', 'mentionedUser', 'speakerUser', 'doneBy'])->get();
         $participants = $people->participants($this->meeting);
 
         $speakers = $this->meeting->speakerNames();
@@ -60,17 +63,49 @@ new #[Layout('components.tasks-layout')] class extends Component
 
         return [
             'drafts' => $drafts,
+            'peek' => $this->peekId ? $drafts->firstWhere('id', $this->peekId) : null,
             'openCount' => $drafts->where('status', MeetingTaskDraft::STATUS_DRAFT)->count(),
+            'doneCount' => $drafts->filter(fn (MeetingTaskDraft $d) => $d->isDone())->count(),
+            'actionableCount' => $drafts->where('status', '!=', MeetingTaskDraft::STATUS_DISMISSED)->count(),
             'participants' => $participants,
             'users' => $people->users()->groupBy(fn (User $u) => $u->department?->name ?? '—')->sortKeys(),
             'categories' => Category::query()->where('is_active', true)->orderBy('name')->get(['id', 'name']),
             'isAdmin' => auth()->user()->isAdmin(),
+            'canManage' => auth()->user()->hasPermission(\App\Enums\Permission::ManageMeetings),
             'viewers' => auth()->user()->isAdmin() ? $this->meeting->viewers()->orderBy('name')->get() : collect(),
             'accessWho' => auth()->user()->isAdmin() ? $this->whoHasAccess($people) : [],
             'colours' => $colours,
             'blocks' => $blocks,
             'speakerUsers' => collect($participants)->filter(fn ($p) => $p['speaker'])->mapWithKeys(fn ($p) => [$p['speaker'] => $p['user']?->name ?? ($p['external'] ? __('meetings.external') : null)]),
         ];
+    }
+
+    /** Task 480: a duplicate or unwanted meeting goes away; its tracker tasks stay. */
+    public function deleteMeeting(\App\Services\AuditLogService $audit): void
+    {
+        abort_unless(auth()->user()->hasPermission(\App\Enums\Permission::ManageMeetings), 403);
+
+        if (! $this->meeting->trashed()) {
+            $this->meeting->forceFill(['deleted_by' => auth()->id()])->save();
+            $this->meeting->delete();
+            $audit->log('meeting.deleted', auth()->user(), $this->meeting, null, ['title' => $this->meeting->title]);
+        }
+
+        session()->flash('meetings_status', __('meetings.deleted_ok', ['title' => $this->meeting->title]));
+        $this->redirectRoute('meetings.index', navigate: true);
+    }
+
+    public function restoreMeeting(\App\Services\AuditLogService $audit): void
+    {
+        abort_unless(auth()->user()->hasPermission(\App\Enums\Permission::ManageMeetings), 403);
+
+        if ($this->meeting->trashed()) {
+            $this->meeting->deleted_by = null;
+            $this->meeting->restore();
+            $audit->log('meeting.restored', auth()->user(), $this->meeting, null, ['title' => $this->meeting->title]);
+        }
+
+        session()->flash('meeting_status', __('meetings.restored_ok'));
     }
 
     public function analyze(MeetingTaskExtractor $extractor): void
@@ -129,10 +164,68 @@ new #[Layout('components.tasks-layout')] class extends Component
         $this->openDraft($draftId)->update(['deadline' => preg_match('/^\d{4}-\d{2}-\d{2}$/', $date) ? $date : null]);
     }
 
+    public function peek(int $draftId): void
+    {
+        $this->peekId = $this->meeting->drafts()->whereKey($draftId)->exists() ? $draftId : null;
+    }
+
+    public function closePeek(): void
+    {
+        $this->peekId = null;
+    }
+
+    public function setDescription(int $draftId, string $text): void
+    {
+        $this->openDraft($draftId)->update(['description' => trim($text) ?: null]);
+    }
+
+    public function setResult(int $draftId, string $text): void
+    {
+        $this->openDraft($draftId)->update(['result' => trim($text) ?: null]);
+    }
+
+    /** «Создать задачу» in the side window: just this one draft. */
+    public function createOne(int $draftId, MeetingTaskCreator $creator): void
+    {
+        $others = array_values(array_diff($this->selected, [$draftId]));
+        $this->selected = [$draftId];
+        $this->createSelected($creator);
+        $this->selected = array_values(array_intersect($others, $this->openIds()));
+    }
+
+    public function setPriority(int $draftId, string $priority): void
+    {
+        $value = (int) $priority;
+        if ($value >= 1 && $value <= 10) {
+            $this->openDraft($draftId)->update(['priority' => $value]);
+        }
+    }
+
     public function dismiss(int $draftId): void
     {
         $this->openDraft($draftId)->update(['status' => MeetingTaskDraft::STATUS_DISMISSED]);
         $this->selected = array_values(array_diff($this->selected, [$draftId]));
+    }
+
+    /** Task 480: a small item was done without a tracker task — record who did it and when. */
+    public function markDone(int $draftId, \App\Services\AuditLogService $audit): void
+    {
+        $draft = $this->openDraft($draftId);
+        $draft->update([
+            'status' => MeetingTaskDraft::STATUS_DONE,
+            'done_by' => auth()->id(),
+            'done_at' => now(),
+        ]);
+        $audit->log('meeting.item_done', auth()->user(), $this->meeting, null, ['draft_id' => $draft->id, 'title' => $draft->title]);
+        $this->selected = array_values(array_diff($this->selected, [$draftId]));
+    }
+
+    public function undoDone(int $draftId, \App\Services\AuditLogService $audit): void
+    {
+        $draft = $this->meeting->drafts()->where('status', MeetingTaskDraft::STATUS_DONE)->findOrFail($draftId);
+        $old = ['draft_id' => $draft->id, 'title' => $draft->title, 'done_by' => $draft->done_by, 'done_at' => $draft->done_at?->toIso8601String()];
+        $draft->update(['status' => MeetingTaskDraft::STATUS_DRAFT, 'done_by' => null, 'done_at' => null]);
+        $audit->log('meeting.item_undone', auth()->user(), $this->meeting, $old, null);
     }
 
     public function restore(int $draftId): void
@@ -243,6 +336,7 @@ new #[Layout('components.tasks-layout')] class extends Component
 
     public function showAt(float $seconds): void
     {
+        $this->peekId = null;
         $this->tab = 'transcript';
         $this->dispatch('meeting-scroll', at: (int) floor($seconds));
     }
@@ -278,12 +372,27 @@ new #[Layout('components.tasks-layout')] class extends Component
             </p>
         </div>
         <div class="flex shrink-0 flex-wrap gap-2">
+            @if ($canManage && ! $meeting->trashed())
+                <x-button variant="secondary" size="sm" wire:click="deleteMeeting" wire:confirm="{{ __('meetings.delete_confirm') }}" data-ui="meeting-delete">
+                    <svg class="h-4 w-4" fill="none" viewBox="0 0 24 24" stroke-width="1.8" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" d="M14.74 9l-.346 9m-4.788 0L9.26 9m9.968-3.21c.342.052.682.107 1.022.166m-1.022-.165L18.16 19.673a2.25 2.25 0 01-2.244 2.077H8.084a2.25 2.25 0 01-2.244-2.077L4.772 5.79m14.456 0a48.108 48.108 0 00-3.478-.397m-12 .562c.34-.059.68-.114 1.022-.165m0 0a48.11 48.11 0 013.478-.397m7.5 0v-.916c0-1.18-.91-2.164-2.09-2.201a51.964 51.964 0 00-3.32 0c-1.18.037-2.09 1.022-2.09 2.201v.916m7.5 0a48.667 48.667 0 00-7.5 0" /></svg>
+                    {{ __('meetings.delete') }}
+                </x-button>
+            @endif
             <a href="{{ $meeting->firefliesUrl() }}" target="_blank" rel="noopener" class="inline-flex items-center gap-1.5 rounded-lg border border-gray-200 bg-surface px-3 py-1.5 text-sm text-gray-700 hover:bg-gray-50">
                 <svg class="h-4 w-4" fill="none" viewBox="0 0 24 24" stroke-width="1.8" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" d="M5.25 5.653c0-.856.917-1.398 1.667-.986l11.54 6.347a1.125 1.125 0 010 1.972l-11.54 6.347a1.125 1.125 0 01-1.667-.986V5.653z" /></svg>
                 {{ __('meetings.open_fireflies') }}
             </a>
         </div>
     </div>
+
+    @if ($meeting->trashed())
+        <div class="flex flex-col gap-2 rounded-lg border border-amber-200 bg-amber-50 px-4 py-2 text-sm text-amber-900 sm:flex-row sm:items-center sm:justify-between" data-ui="meeting-deleted">
+            <span>{{ __('meetings.deleted_banner', ['name' => $meeting->deletedBy?->name ?? '—', 'date' => $meeting->deleted_at->timezone('Europe/Kyiv')->format('d.m.Y H:i')]) }}</span>
+            @if ($canManage)
+                <x-button variant="secondary" size="sm" wire:click="restoreMeeting" data-ui="meeting-restore">{{ __('meetings.restore_meeting') }}</x-button>
+            @endif
+        </div>
+    @endif
 
     @if (session('meeting_status'))
         <div class="rounded-lg border border-green-200 bg-green-50 px-4 py-2 text-sm text-green-800">{{ session('meeting_status') }}</div>
@@ -309,6 +418,9 @@ new #[Layout('components.tasks-layout')] class extends Component
                     {{-- Toolbar --}}
                     <div class="flex flex-col gap-3 border-b border-gray-100 px-4 py-3 sm:flex-row sm:items-center sm:justify-between">
                         <div class="text-xs text-gray-500">
+                            @if ($actionableCount > 0)
+                                <span class="me-2 font-medium text-gray-700" data-ui="meeting-done-count">{{ __('meetings.done_count', ['done' => $doneCount, 'total' => $actionableCount]) }}</span>
+                            @endif
                             @if ($meeting->analyzed_at)
                                 {{ __('meetings.analyzed_by', ['date' => $meeting->analyzed_at->timezone('Europe/Kyiv')->format('d.m.Y H:i'), 'model' => $meeting->analysis_model]) }}
                             @endif
@@ -348,93 +460,45 @@ new #[Layout('components.tasks-layout')] class extends Component
                         <ul class="divide-y divide-gray-100" data-ui="meeting-drafts">
                             @foreach ($drafts as $draft)
                                 @php($open = $draft->status === \App\Models\MeetingTaskDraft::STATUS_DRAFT)
-                                <li wire:key="draft-{{ $draft->id }}" class="flex gap-3 px-4 py-3 {{ $draft->status === 'dismissed' ? 'opacity-50' : '' }}">
-                                    <div class="pt-1">
+                                <li wire:key="draft-{{ $draft->id }}" class="group flex items-center gap-3 px-4 py-2.5 transition-colors hover:bg-gray-50 {{ $peekId === $draft->id ? 'bg-primary-50/60' : '' }} {{ $draft->status === 'dismissed' ? 'opacity-50' : '' }}">
+                                    <div class="flex w-4 shrink-0 justify-center">
                                         @if ($open)
                                             <input type="checkbox" value="{{ $draft->id }}" wire:model.live="selected" aria-label="{{ __('Select') }}: {{ $draft->title }}" class="h-4 w-4 rounded border-gray-300 text-primary-600 focus:ring-primary-500">
-                                        @elseif ($draft->status === 'created')
+                                        @elseif ($draft->isDone())
                                             <svg class="h-4 w-4 text-green-600" fill="none" viewBox="0 0 24 24" stroke-width="2.5" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" d="M4.5 12.75l6 6 9-13.5" /></svg>
-                                        @else
-                                            <span class="block h-4 w-4"></span>
                                         @endif
                                     </div>
-                                    <div class="min-w-0 flex-1 space-y-1.5">
-                                        @if ($open)
-                                            <input type="text" value="{{ $draft->title }}" wire:change="setTitle({{ $draft->id }}, $event.target.value)" aria-label="{{ __('Title') }}"
-                                                class="w-full rounded-md border-transparent px-1.5 py-0.5 -mx-1.5 text-sm font-medium text-gray-900 hover:border-gray-200 focus:border-primary-300 focus:ring-primary-200">
-                                        @else
-                                            <div class="text-sm font-medium text-gray-900">
-                                                {{ $draft->title }}
-                                                @if ($draft->task)
-                                                    <a href="{{ route('tasks.show', $draft->task) }}" wire:navigate class="ml-1 text-primary-600 hover:underline">№{{ $draft->task->number }}</a>
-                                                @endif
-                                            </div>
-                                        @endif
-
-                                        @if ($draft->description)
-                                            <p class="text-xs text-gray-600">{{ $draft->description }}</p>
-                                        @endif
-
-                                        @if ($draft->quote)
-                                            <div class="rounded-md border-l-2 border-primary-200 bg-primary-50/50 px-2.5 py-1.5 text-xs text-gray-700">
-                                                «{{ $draft->quote }}»
-                                                <span class="text-gray-500">— {{ $draft->speaker_name }}</span>
-                                                @if ($draft->start_seconds !== null)
-                                                    <span class="whitespace-nowrap">
-                                                        · <a href="{{ $meeting->firefliesUrl($draft->start_seconds) }}" target="_blank" rel="noopener" class="font-medium text-primary-600 hover:underline">▶ {{ \App\Models\Meeting::formatSeconds($draft->start_seconds) }} {{ __('meetings.in_recording') }}</a>
-                                                        · <button type="button" wire:click="showAt({{ $draft->start_seconds }})" class="font-medium text-primary-600 hover:underline">{{ __('meetings.in_transcript') }}</button>
-                                                    </span>
-                                                @endif
-                                            </div>
-                                        @endif
-
-                                        <div class="flex flex-wrap items-center gap-x-3 gap-y-1.5 text-xs">
-                                            <label class="flex items-center gap-1.5">
-                                                <span class="text-gray-500">{{ __('meetings.assignee') }}</span>
-                                                @if ($open)
-                                                    <select wire:change="setAssignee({{ $draft->id }}, $event.target.value)" class="rounded-md border-gray-200 py-0.5 pl-2 pr-7 text-xs focus:border-primary-300 focus:ring-primary-200 {{ $draft->assignee ? '' : 'text-red-600' }}">
-                                                        <option value="">{{ __('meetings.no_assignee') }}</option>
-                                                        @foreach ($users as $dept => $list)
-                                                            <optgroup label="{{ $dept }}">
-                                                                @foreach ($list as $u)
-                                                                    <option value="{{ $u->id }}" @selected($draft->assignee_id === $u->id)>{{ $u->name }}</option>
-                                                                @endforeach
-                                                            </optgroup>
-                                                        @endforeach
-                                                    </select>
-                                                @else
-                                                    <span class="font-medium text-gray-800">{{ $draft->assignee?->name ?? '—' }}</span>
-                                                @endif
-                                            </label>
-                                            <label class="flex items-center gap-1.5">
-                                                <span class="text-gray-500">{{ __('meetings.deadline') }}</span>
-                                                @if ($open)
-                                                    <input type="date" value="{{ $draft->deadline?->toDateString() }}" wire:change="setDeadline({{ $draft->id }}, $event.target.value)" class="rounded-md border-gray-200 py-0.5 px-2 text-xs focus:border-primary-300 focus:ring-primary-200">
-                                                @else
-                                                    <span class="text-gray-800">{{ $draft->deadline?->format('d.m.Y') ?? '—' }}</span>
-                                                @endif
-                                            </label>
-                                            @if ($draft->deadline_phrase)
-                                                <span class="text-gray-500">«{{ $draft->deadline_phrase }}»</span>
-                                            @endif
-                                        </div>
-
-                                        <div class="flex flex-wrap items-center gap-2 text-xs">
-                                            @php($reasonColour = match ($draft->assignment_reason) { 'named' => 'text-green-700 bg-green-50 ring-green-200', 'manual' => 'text-gray-700 bg-gray-50 ring-gray-200', 'unassigned' => 'text-red-700 bg-red-50 ring-red-200', default => 'text-amber-800 bg-amber-50 ring-amber-200' })
-                                            <span class="rounded px-1.5 py-0.5 ring-1 {{ $reasonColour }}">
-                                                {{ __('meetings.reason.'.$draft->assignment_reason, ['name' => $draft->mentionedUser?->name ?? $draft->mentioned_name]) }}
+                                    <button type="button" wire:click="peek({{ $draft->id }})" class="min-w-0 flex-1 text-left" data-ui="draft-open">
+                                        <span class="block truncate text-sm font-medium text-gray-900 group-hover:text-primary-700 {{ $draft->status === 'dismissed' ? 'line-through' : '' }}">{{ $draft->title }}</span>
+                                        <span class="mt-0.5 flex flex-wrap items-center gap-x-3 gap-y-0.5 text-xs text-gray-500">
+                                            <span class="inline-flex items-center gap-1 {{ $draft->assignee ? '' : 'font-medium text-red-600' }}">
+                                                <svg class="h-3.5 w-3.5" fill="none" viewBox="0 0 24 24" stroke-width="1.8" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" d="M15.75 6a3.75 3.75 0 11-7.5 0 3.75 3.75 0 017.5 0zM4.501 20.118a7.5 7.5 0 0114.998 0A17.933 17.933 0 0112 21.75c-2.676 0-5.216-.584-7.499-1.632z" /></svg>
+                                                {{ $draft->assignee?->name ?? __('meetings.no_assignee_short') }}
                                             </span>
-                                            @if ($draft->status === 'created')
-                                                <span class="rounded bg-green-50 px-1.5 py-0.5 text-green-700 ring-1 ring-green-200">{{ __('meetings.created') }}</span>
+                                            @if ($draft->deadline)
+                                                <span class="inline-flex items-center gap-1">
+                                                    <svg class="h-3.5 w-3.5" fill="none" viewBox="0 0 24 24" stroke-width="1.8" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" d="M6.75 3v2.25M17.25 3v2.25M3 18.75V7.5a2.25 2.25 0 012.25-2.25h13.5A2.25 2.25 0 0121 7.5v11.25m-18 0A2.25 2.25 0 005.25 21h13.5A2.25 2.25 0 0021 18.75m-18 0v-7.5A2.25 2.25 0 015.25 9h13.5A2.25 2.25 0 0121 11.25v7.5" /></svg>
+                                                    {{ $draft->deadline->format('d.m.Y') }}
+                                                </span>
                                             @endif
-                                        </div>
-                                    </div>
-                                    <div class="shrink-0 pt-0.5">
-                                        @if ($open)
-                                            <button type="button" wire:click="dismiss({{ $draft->id }})" class="text-xs text-gray-500 hover:text-red-600">{{ __('meetings.dismiss') }}</button>
+                                            @if ($draft->start_seconds !== null)
+                                                <span class="hidden sm:inline">{{ \App\Models\Meeting::formatSeconds($draft->start_seconds) }}</span>
+                                            @endif
+                                        </span>
+                                    </button>
+                                    <div class="flex shrink-0 items-center gap-2 text-xs">
+                                        @if ($draft->status === 'created')
+                                            @if ($draft->task)
+                                                <a href="{{ route('tasks.show', $draft->task) }}" wire:navigate class="rounded px-1.5 py-0.5 {{ $draft->task->status->badgeClasses() }}" data-ui="draft-task-status">№{{ $draft->task->number }} · {{ $draft->task->status->label() }}</a>
+                                            @else
+                                                <span class="rounded bg-gray-100 px-1.5 py-0.5 text-gray-600">{{ __('meetings.task_deleted') }}</span>
+                                            @endif
+                                        @elseif ($draft->status === 'done')
+                                            <span class="rounded bg-success-50 px-1.5 py-0.5 text-success-700">{{ __('meetings.mark_done') }}</span>
                                         @elseif ($draft->status === 'dismissed')
-                                            <button type="button" wire:click="restore({{ $draft->id }})" class="text-xs text-primary-600 hover:text-primary-800">{{ __('meetings.restore') }}</button>
+                                            <span class="rounded bg-gray-100 px-1.5 py-0.5 text-gray-600">{{ __('meetings.dismissed') }}</span>
                                         @endif
+                                        <span title="{{ __('meetings.priority') }}" class="inline-flex h-6 min-w-6 items-center justify-center rounded-md px-1.5 font-semibold tabular-nums {{ ($draft->task?->priority ?? $draft->priority) >= 9 ? 'bg-red-50 text-red-700 ring-1 ring-inset ring-red-200' : 'bg-gray-100 text-gray-600' }}" data-ui="draft-priority">{{ $draft->task?->priority ?? $draft->priority }}</span>
                                     </div>
                                 </li>
                             @endforeach
@@ -460,6 +524,163 @@ new #[Layout('components.tasks-layout')] class extends Component
                         @endif
                     @endif
                 </x-card>
+                @if ($peek)
+                    @php($open = $peek->status === \App\Models\MeetingTaskDraft::STATUS_DRAFT)
+                    @php($prio = $peek->task?->priority ?? $peek->priority)
+                    <x-sheet :open="true" wire:key="peek-{{ $peek->id }}">
+                        <div class="flex h-full min-h-0 flex-col" data-ui="draft-sheet">
+                            {{-- Header --}}
+                            <div class="flex items-center justify-between gap-3 border-b border-gray-100 px-5 py-3">
+                                <div class="flex items-center gap-2 text-xs text-gray-500">
+                                    <span>{{ __('meetings.draft_from_meeting') }}</span>
+                                    @if ($peek->status === 'created' && $peek->task)
+                                        <a href="{{ route('tasks.show', $peek->task) }}" wire:navigate class="rounded px-1.5 py-0.5 {{ $peek->task->status->badgeClasses() }}">№{{ $peek->task->number }} · {{ $peek->task->status->label() }}</a>
+                                    @elseif ($peek->status === 'done')
+                                        <span class="rounded bg-success-50 px-1.5 py-0.5 text-success-700">{{ __('meetings.mark_done') }}</span>
+                                    @elseif ($peek->status === 'dismissed')
+                                        <span class="rounded bg-gray-100 px-1.5 py-0.5 text-gray-600">{{ __('meetings.dismissed') }}</span>
+                                    @endif
+                                </div>
+                                <button type="button" wire:click="closePeek" class="rounded-md p-1 text-gray-400 hover:bg-gray-100 hover:text-gray-700" aria-label="{{ __('Close') }}">
+                                    <x-icon.x-mark class="h-5 w-5" />
+                                </button>
+                            </div>
+
+                            <div class="min-h-0 flex-1 space-y-6 overflow-y-auto px-5 py-5">
+                                {{-- Title --}}
+                                @if ($open)
+                                    <textarea rows="1" x-data x-init="$nextTick(() => { $el.style.height = $el.scrollHeight + 'px' })" x-on:input="$el.style.height = 'auto'; $el.style.height = $el.scrollHeight + 'px'" wire:change="setTitle({{ $peek->id }}, $event.target.value)" aria-label="{{ __('Title') }}"
+                                        class="-mx-2 w-[calc(100%+1rem)] resize-none overflow-hidden rounded-md border-transparent px-2 py-1 text-lg font-semibold leading-snug text-gray-900 hover:border-gray-200 focus:border-primary-300 focus:ring-primary-200">{{ $peek->title }}</textarea>
+                                @else
+                                    <h2 class="text-lg font-semibold leading-snug text-gray-900">{{ $peek->title }}</h2>
+                                @endif
+
+                                {{-- Fields --}}
+                                <dl class="grid grid-cols-[7rem_1fr] items-baseline gap-x-4 gap-y-3 text-sm">
+                                    <dt class="pt-1.5 text-gray-500">{{ __('meetings.assignee') }}</dt>
+                                    <dd>
+                                        @if ($open)
+                                            <select wire:change="setAssignee({{ $peek->id }}, $event.target.value)" class="w-full max-w-xs rounded-md border-gray-200 py-1 pl-2 pr-8 text-sm focus:border-primary-300 focus:ring-primary-200 {{ $peek->assignee ? '' : 'text-red-600' }}">
+                                                <option value="">{{ __('meetings.no_assignee') }}</option>
+                                                @foreach ($users as $dept => $list)
+                                                    <optgroup label="{{ $dept }}">
+                                                        @foreach ($list as $u)
+                                                            <option value="{{ $u->id }}" @selected($peek->assignee_id === $u->id)>{{ $u->name }}</option>
+                                                        @endforeach
+                                                    </optgroup>
+                                                @endforeach
+                                            </select>
+                                        @else
+                                            <span class="font-medium text-gray-900">{{ $peek->assignee?->name ?? '—' }}</span>
+                                        @endif
+                                        @php($reasonColour = match ($peek->assignment_reason) { 'named' => 'text-green-700 bg-green-50 ring-green-200', 'manual' => 'text-gray-700 bg-gray-50 ring-gray-200', 'unassigned' => 'text-red-700 bg-red-50 ring-red-200', default => 'text-amber-800 bg-amber-50 ring-amber-200' })
+                                        <div class="mt-1"><span class="rounded px-1.5 py-0.5 text-xs ring-1 {{ $reasonColour }}">{{ __('meetings.reason.'.$peek->assignment_reason, ['name' => $peek->mentionedUser?->name ?? $peek->mentioned_name]) }}</span></div>
+                                    </dd>
+
+                                    <dt class="text-gray-500">{{ __('meetings.deadline') }}</dt>
+                                    <dd class="flex flex-wrap items-center gap-2">
+                                        @if ($open)
+                                            <input type="date" value="{{ $peek->deadline?->toDateString() }}" wire:change="setDeadline({{ $peek->id }}, $event.target.value)" class="rounded-md border-gray-200 py-1 px-2 text-sm focus:border-primary-300 focus:ring-primary-200">
+                                        @else
+                                            <span class="text-gray-900">{{ $peek->deadline?->format('d.m.Y') ?? '—' }}</span>
+                                        @endif
+                                        @if ($peek->deadline_phrase)
+                                            <span class="text-xs text-gray-500">«{{ $peek->deadline_phrase }}»</span>
+                                        @elseif (! $peek->deadline)
+                                            <span class="text-xs text-gray-400">{{ __('meetings.deadline_not_said') }}</span>
+                                        @endif
+                                    </dd>
+
+                                    <dt class="text-gray-500">{{ __('meetings.priority') }}</dt>
+                                    <dd class="flex items-center gap-2">
+                                        @if ($open)
+                                            <select wire:change="setPriority({{ $peek->id }}, $event.target.value)" class="rounded-md border-gray-200 py-1 pl-2 pr-8 text-sm focus:border-primary-300 focus:ring-primary-200 {{ $prio >= 9 ? 'font-semibold text-red-700' : '' }}">
+                                                @foreach (range(1, 10) as $p)
+                                                    <option value="{{ $p }}" @selected($prio === $p)>{{ $p }}</option>
+                                                @endforeach
+                                            </select>
+                                        @else
+                                            <span class="font-semibold {{ $prio >= 9 ? 'text-red-700' : 'text-gray-900' }}">{{ $prio }}</span>
+                                        @endif
+                                        @if ($prio >= 9)
+                                            <span class="text-xs font-medium text-red-700">{{ __('meetings.urgent') }}</span>
+                                        @endif
+                                    </dd>
+                                </dl>
+
+                                {{-- What to do --}}
+                                <section>
+                                    <h3 class="mb-1.5 text-xs font-semibold uppercase tracking-wide text-gray-500">{{ __('meetings.what_to_do') }}</h3>
+                                    @if ($open)
+                                        <textarea rows="5" wire:change="setDescription({{ $peek->id }}, $event.target.value)" aria-label="{{ __('meetings.what_to_do') }}"
+                                            class="-mx-2 w-[calc(100%+1rem)] rounded-md border-transparent px-2 py-1 text-sm leading-relaxed text-gray-800 hover:border-gray-200 focus:border-primary-300 focus:ring-primary-200">{{ $peek->description }}</textarea>
+                                    @else
+                                        <p class="whitespace-pre-line text-sm leading-relaxed text-gray-800">{{ $peek->description ?: '—' }}</p>
+                                    @endif
+                                </section>
+
+                                {{-- Result --}}
+                                <section class="rounded-lg border border-success-200 bg-success-50/60 px-4 py-3" data-ui="draft-result">
+                                    <h3 class="mb-1 flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wide text-success-700">
+                                        <svg class="h-4 w-4" fill="none" viewBox="0 0 24 24" stroke-width="2" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" d="M3 3v1.5M3 21v-6m0 0l2.77-.693a9 9 0 016.208.682l.108.054a9 9 0 006.086.71l3.114-.732a48.524 48.524 0 01-.005-10.499l-3.11.732a9 9 0 01-6.085-.711l-.108-.054a9 9 0 00-6.208-.682L3 4.5M3 15V4.5" /></svg>
+                                        {{ __('meetings.result') }}
+                                    </h3>
+                                    @if ($open)
+                                        <textarea rows="2" wire:change="setResult({{ $peek->id }}, $event.target.value)" aria-label="{{ __('meetings.result') }}"
+                                            class="-mx-2 w-[calc(100%+1rem)] resize-none rounded-md border-transparent bg-transparent px-2 py-1 text-sm text-gray-900 hover:border-success-200 focus:border-success-300 focus:ring-success-200">{{ $peek->result }}</textarea>
+                                    @else
+                                        <p class="text-sm text-gray-900">{{ $peek->result ?: '—' }}</p>
+                                    @endif
+                                </section>
+
+                                {{-- Quote --}}
+                                @if ($peek->quote)
+                                    <section>
+                                        <h3 class="mb-1.5 text-xs font-semibold uppercase tracking-wide text-gray-500">{{ __('meetings.quote') }}</h3>
+                                        <figure class="relative rounded-lg bg-gray-50 px-4 py-3 ps-9">
+                                            <span class="absolute left-3 top-1 font-serif text-3xl leading-none text-primary-300">“</span>
+                                            <blockquote class="text-sm italic leading-relaxed text-gray-800">{{ $peek->quote }}</blockquote>
+                                            <figcaption class="mt-2 flex flex-wrap items-center gap-x-2 text-xs text-gray-500">
+                                                <span class="font-medium text-gray-700">— {{ $peek->speakerUser?->name ?? $peek->speaker_name }}</span>
+                                                @if ($peek->start_seconds !== null)
+                                                    <span>{{ \App\Models\Meeting::formatSeconds($peek->start_seconds) }}</span>
+                                                    <a href="{{ $meeting->firefliesUrl($peek->start_seconds) }}" target="_blank" rel="noopener" class="font-medium text-primary-600 hover:underline">▶ {{ __('meetings.in_recording') }}</a>
+                                                    <button type="button" wire:click="showAt({{ $peek->start_seconds }})" class="font-medium text-primary-600 hover:underline">{{ __('meetings.in_transcript') }}</button>
+                                                @endif
+                                            </figcaption>
+                                        </figure>
+                                    </section>
+                                @endif
+
+                                @if ($peek->status === 'created' && $peek->task && $peek->isDone() && $peek->task->completed_at)
+                                    <p class="text-sm text-green-700">{{ __('meetings.done_by', ['name' => $peek->task->closedBy?->name ?? $peek->task->assignee?->name ?? '—', 'date' => $peek->task->completed_at->timezone('Europe/Kyiv')->format('d.m.Y H:i')]) }}</p>
+                                @elseif ($peek->status === 'done')
+                                    <p class="text-sm text-success-700">{{ __('meetings.done_by', ['name' => $peek->doneBy?->name ?? '—', 'date' => $peek->done_at?->timezone('Europe/Kyiv')->format('d.m.Y H:i')]) }} · {{ __('meetings.done_without_task') }}</p>
+                                @endif
+                            </div>
+
+                            {{-- Footer --}}
+                            <div class="flex flex-wrap items-center justify-between gap-2 border-t border-gray-100 bg-surface px-5 py-3">
+                                @if ($open)
+                                    <div class="flex items-center gap-3">
+                                        <button type="button" wire:click="markDone({{ $peek->id }})" class="inline-flex items-center gap-1 rounded-md px-2 py-1 text-sm font-medium text-success-700 ring-1 ring-inset ring-success-200 hover:bg-success-50" data-ui="draft-mark-done">
+                                            <svg class="h-4 w-4" fill="none" viewBox="0 0 24 24" stroke-width="2.5" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" d="M4.5 12.75l6 6 9-13.5" /></svg>
+                                            {{ __('meetings.mark_done') }}
+                                        </button>
+                                        <button type="button" wire:click="dismiss({{ $peek->id }})" class="text-sm text-gray-500 hover:text-red-600">{{ __('meetings.dismiss') }}</button>
+                                    </div>
+                                    <x-button variant="primary" size="sm" wire:click="createOne({{ $peek->id }})" wire:loading.attr="disabled" data-ui="draft-create-one">{{ __('meetings.create_one') }}</x-button>
+                                @elseif ($peek->status === 'done')
+                                    <button type="button" wire:click="undoDone({{ $peek->id }})" wire:confirm="{{ __('meetings.undo_done_confirm') }}" class="text-sm text-gray-500 hover:text-primary-700" data-ui="draft-undo-done">{{ __('meetings.undo_done') }}</button>
+                                @elseif ($peek->status === 'dismissed')
+                                    <button type="button" wire:click="restore({{ $peek->id }})" class="text-sm font-medium text-primary-600 hover:text-primary-800">{{ __('meetings.restore') }}</button>
+                                @elseif ($peek->task)
+                                    <a href="{{ route('tasks.show', $peek->task) }}" wire:navigate class="text-sm font-medium text-primary-600 hover:underline">{{ __('meetings.open_task', ['number' => $peek->task->number]) }}</a>
+                                @endif
+                            </div>
+                        </div>
+                    </x-sheet>
+                @endif
             @elseif ($tab === 'transcript')
                 <x-card padding="p-0">
                     <div x-data="{ q: '' }"

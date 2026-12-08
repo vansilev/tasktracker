@@ -16,6 +16,7 @@ use Illuminate\Database\Eloquent\Relations\HasMany;
 use Illuminate\Foundation\Auth\User as Authenticatable;
 use Illuminate\Notifications\Notifiable;
 use Illuminate\Support\Collection;
+use Laravel\Passport\Token;
 use Laravel\Sanctum\HasApiTokens;
 
 #[Fillable([
@@ -124,6 +125,11 @@ class User extends Authenticatable implements HasLocalePreference
         return $query
             ->where('is_active', true)
             ->when($email !== '', fn ($q) => $q->where('email', '!=', $email));
+    }
+
+    public function oauthAccessTokens(): HasMany
+    {
+        return $this->hasMany(Token::class, 'user_id');
     }
 
     public function kommoReadKeys(): HasMany

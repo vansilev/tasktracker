@@ -3,8 +3,10 @@
 namespace App\Models;
 
 use Illuminate\Database\Eloquent\Model;
+use Illuminate\Database\Eloquent\Relations\BelongsTo;
 use Illuminate\Database\Eloquent\Relations\BelongsToMany;
 use Illuminate\Database\Eloquent\Relations\HasMany;
+use Illuminate\Database\Eloquent\SoftDeletes;
 
 /**
  * A meeting recorded by Fireflies (task 456). The transcript is a copy:
@@ -13,6 +15,10 @@ use Illuminate\Database\Eloquent\Relations\HasMany;
  */
 class Meeting extends Model
 {
+    // Deleted meetings stay as a record: links from tasks keep working and the import
+    // does not bring them back.
+    use SoftDeletes;
+
     /** Participants, the organizer and the people let in by hand. */
     public const ACCESS_PARTICIPANTS = 'participants';
 
@@ -25,6 +31,7 @@ class Meeting extends Model
 
     protected $fillable = [
         'fireflies_id',
+        'twin_fireflies_ids',
         'title',
         'started_at',
         'duration_minutes',
@@ -41,6 +48,7 @@ class Meeting extends Model
         'analysis_model',
         'analysis_error',
         'access_mode',
+        'deleted_by',
     ];
 
     protected function casts(): array
@@ -53,12 +61,18 @@ class Meeting extends Model
             'attendees' => 'array',
             'sentences' => 'array',
             'speaker_map' => 'array',
+            'twin_fireflies_ids' => 'array',
         ];
     }
 
     public function viewers(): BelongsToMany
     {
         return $this->belongsToMany(User::class, 'meeting_viewers');
+    }
+
+    public function deletedBy(): BelongsTo
+    {
+        return $this->belongsTo(User::class, 'deleted_by');
     }
 
     public function drafts(): HasMany

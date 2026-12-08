@@ -41,7 +41,12 @@ class TaskQueryService
         return $query->paginate($perPage);
     }
 
-    public function findByNumber(User $user, int $number): Task
+    /**
+     * The task the user may see, as a plain model — for changing it (a comment, a status).
+     * Not findByNumber(): that one loads people with id, name and e-mail only, for display,
+     * and the notifications then see nobody as active and write to no one.
+     */
+    public function findAccessibleByNumber(User $user, int $number): Task
     {
         $task = $this->visibility->accessibleQuery($user)
             ->where('number', $number)
@@ -50,6 +55,13 @@ class TaskQueryService
         if ($task === null) {
             throw (new ModelNotFoundException)->setModel(Task::class, [$number]);
         }
+
+        return $task;
+    }
+
+    public function findByNumber(User $user, int $number): Task
+    {
+        $task = $this->findAccessibleByNumber($user, $number);
 
         $task->load([
             'initiator:id,name,email',

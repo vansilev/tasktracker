@@ -4,6 +4,8 @@ return [
     'guide_title' => 'How to connect Cursor',
     'guide_intro' => 'After connecting, you can ask Cursor to show, create, or update your Task Tracker tasks. Cursor receives only the permissions assigned to your account.',
     'guide_mcp' => 'MCP is just the technical name of the connection. You do not need to understand MCP: follow the steps below in order.',
+    'claude_title' => 'Claude on claude.ai',
+    'claude_body' => 'No token is needed. In the add-connector window, enter any name and the address https://task.avant.od.ua/mcp, click Continue, and sign in to the tracker with your account. Then click Allow. Do not put a token in the address.',
     'video_title' => 'Video guide',
     'video_hint' => 'A narrated step-by-step video, 2–3 minutes. Choose where you use Cursor.',
     'video_close' => 'Collapse video',
@@ -69,4 +71,8 @@ return [
     'last_used' => 'Last used',
     'never_used' => 'not used yet',
     'limit' => 'You can keep at most :max tokens. Revoke one to create another.',
+    'mcp_connections_title' => 'Claude and Cursor sign-ins',
+    'mcp_connections_hint' => 'These are connections you allowed on the sign-in page. Disconnecting closes access immediately. The app will have to sign in again.',
+    'mcp_disconnect' => 'Disconnect',
+    'mcp_disconnect_confirm' => 'Disconnect this app? It will have to sign in again.',
 ];

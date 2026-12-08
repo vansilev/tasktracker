@@ -1,8 +1,11 @@
 <?php
 
+use App\Services\TaskUnreadService;
+use App\Services\TaskVisibilityService;
 use App\Support\InAppNotification;
 use Illuminate\Notifications\DatabaseNotification;
 use Livewire\Attributes\Layout;
+use Livewire\Attributes\On;
 use Livewire\Attributes\Url;
 use Livewire\Volt\Component;
 use Livewire\WithPagination;
@@ -13,6 +16,10 @@ new #[Layout('components.tasks-layout', ['title' => 'Notifications'])] class ext
 
     #[Url]
     public string $inbox = 'unread';
+
+    // Task shown in the side panel. Kept out of the URL on purpose (task 501):
+    // the page and its address stay as they are while the panel is open.
+    public ?int $peek = null;
 
     public function showInbox(string $inbox): void
     {
@@ -35,7 +42,7 @@ new #[Layout('components.tasks-layout', ['title' => 'Notifications'])] class ext
         $number = InAppNotification::taskNumber($data);
 
         if ($number !== null) {
-            $this->redirect(route('tasks.index', ['peek' => $number]), navigate: true);
+            $this->openPeek($number);
 
             return;
         }
@@ -45,6 +52,30 @@ new #[Layout('components.tasks-layout', ['title' => 'Notifications'])] class ext
         if ($billingId !== null) {
             $this->redirect(route('billing.index', ['item' => $billingId]), navigate: true);
         }
+    }
+
+    #[On('task-open-peek')]
+    public function openPeek(int $number): void
+    {
+        $visible = $number > 0
+            ? app(TaskVisibilityService::class)
+                ->accessibleQuery(auth()->user())
+                ->where('number', $number)
+                ->first()
+            : null;
+
+        $this->peek = $visible?->number;
+
+        if ($visible) {
+            app(TaskUnreadService::class)->markSeen(auth()->user(), $visible);
+            $this->dispatch('task-seen');
+        }
+    }
+
+    #[On('task-close-peek')]
+    public function closePeek(): void
+    {
+        $this->peek = null;
     }
 
     public function markAllAsRead(): void
@@ -101,12 +132,13 @@ new #[Layout('components.tasks-layout', ['title' => 'Notifications'])] class ext
         @forelse ($notifications as $notification)
             @php
                 $data = $notification->data ?? [];
+                $isPeeked = $peek !== null && InAppNotification::taskNumber($data) === $peek;
             @endphp
             <button
                 type="button"
                 data-ui="notification-item"
                 wire:click="open('{{ $notification->id }}')"
-                class="flex w-full items-start gap-3 border-b border-gray-50 px-4 py-3 text-start last:border-b-0 hover:bg-gray-50 {{ $notification->read_at ? '' : 'bg-primary-50/40' }}"
+                class="flex w-full items-start gap-3 border-b border-gray-50 px-4 py-3 text-start last:border-b-0 {{ $isPeeked ? 'bg-primary-50 hover:bg-primary-50' : ($notification->read_at ? 'hover:bg-gray-50' : 'bg-primary-50/40 hover:bg-gray-50') }}"
             >
                 <span class="mt-1.5 h-2 w-2 shrink-0 rounded-full {{ $notification->read_at ? 'bg-gray-200' : 'bg-primary-500' }}" aria-hidden="true"></span>
                 <span class="min-w-0 flex-1">
@@ -125,4 +157,10 @@ new #[Layout('components.tasks-layout', ['title' => 'Notifications'])] class ext
             <div class="border-t border-gray-100 bg-gray-50/50 px-4 py-3">{{ $notifications->links() }}</div>
         @endif
     </div>
+
+    @if ($peek)
+        <x-sheet :open="true">
+            <livewire:pages.tasks.peek :number="$peek" :key="'peek-'.$peek" />
+        </x-sheet>
+    @endif
 </div>

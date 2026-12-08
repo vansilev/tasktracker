@@ -59,7 +59,7 @@ new class extends Component
 
         if ($number !== null) {
             $this->dispatch('task-open-peek', number: $number);
-            $this->js('if (!/^\\/tasks\\/?$/.test(window.location.pathname)) { Livewire.navigate('.json_encode(route('tasks.index', ['peek' => $number])).'); }');
+            $this->js('if (!/^\\/(tasks|notifications)\\/?$/.test(window.location.pathname)) { Livewire.navigate('.json_encode(route('tasks.index', ['peek' => $number])).'); }');
 
             return;
         }

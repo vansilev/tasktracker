@@ -15,7 +15,7 @@ class MeetingTaskCreator
 {
     public function __construct(private TaskService $tasks) {}
 
-    public function create(User $actor, MeetingTaskDraft $draft, int $categoryId, int $priority = 5): Task
+    public function create(User $actor, MeetingTaskDraft $draft, int $categoryId, ?int $priority = null): Task
     {
         if ($draft->status !== MeetingTaskDraft::STATUS_DRAFT) {
             throw ValidationException::withMessages(['draft' => __('meetings.already_handled')]);
@@ -41,7 +41,7 @@ class MeetingTaskCreator
             [
                 'title' => $draft->title,
                 'description' => $this->description($draft, $meeting),
-                'priority' => $priority,
+                'priority' => $priority ?? $draft->priority ?? MeetingTaskDraft::PRIORITY_DEFAULT,
                 'department_id' => $assignee->department_id,
                 'category_id' => $categoryId,
                 'assignee_id' => $assignee->id,
@@ -61,6 +61,10 @@ class MeetingTaskCreator
         return $task;
     }
 
+    /**
+     * The meeting template: exactly three lines — what to do, the result, the quote
+     * (who said it, when) — plus a small link back to the meeting and the recording.
+     */
     private function description(MeetingTaskDraft $draft, Meeting $meeting): string
     {
         $e = fn (?string $v) => e((string) $v);
@@ -70,18 +74,15 @@ class MeetingTaskCreator
             $html .= '<p>'.$e($draft->description).'</p>';
         }
 
+        if ($draft->result) {
+            $html .= '<p><strong>'.$e(__('meetings.result')).':</strong> '.$e($draft->result).'</p>';
+        }
+
         if ($draft->quote) {
-            $who = $draft->speaker_name ? ' — '.$e($draft->speaker_name) : '';
+            $speaker = $draft->speakerUser?->name ?? $draft->speaker_name;
+            $who = $speaker ? ' — '.$e($speaker) : '';
             $at = $draft->start_seconds !== null ? ', '.Meeting::formatSeconds($draft->start_seconds) : '';
-            $html .= '<blockquote><p>«'.$e($draft->quote).'»'.$who.$at.'</p></blockquote>';
-        }
-
-        if ($draft->assignment_reason === 'absent_speaker' && $draft->mentioned_name) {
-            $html .= '<p>'.$e(__('meetings.absent_note', ['name' => $draft->mentionedUser?->name ?? $draft->mentioned_name])).'</p>';
-        }
-
-        if ($draft->deadline_phrase) {
-            $html .= '<p>'.$e(__('meetings.deadline_said', ['phrase' => $draft->deadline_phrase])).'</p>';
+            $html .= '<p>«'.$e($draft->quote).'»'.$who.$at.'</p>';
         }
 
         $html .= '<p>'.$e(__('meetings.from_meeting')).' <a href="'.$e(route('meetings.show', $meeting)).'">'

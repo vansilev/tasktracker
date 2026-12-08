@@ -2,6 +2,7 @@
 
 namespace App\Models;
 
+use App\Enums\TaskStatus;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
 
@@ -14,14 +15,25 @@ class MeetingTaskDraft extends Model
 
     public const STATUS_DISMISSED = 'dismissed';
 
+    /** Ticked as done right in the meeting, no tracker task (task 480). */
+    public const STATUS_DONE = 'done';
+
+    /** Template: priority 6 unless it was said to be urgent (9). */
+    public const PRIORITY_DEFAULT = 6;
+
+    public const PRIORITY_URGENT = 9;
+
     protected $attributes = [
         'status' => self::STATUS_DRAFT,
+        'priority' => self::PRIORITY_DEFAULT,
     ];
 
     protected $fillable = [
         'meeting_id',
         'title',
         'description',
+        'result',
+        'priority',
         'assignee_id',
         'assignment_reason',
         'mentioned_name',
@@ -35,6 +47,8 @@ class MeetingTaskDraft extends Model
         'status',
         'task_id',
         'created_by',
+        'done_by',
+        'done_at',
         'sort_order',
     ];
 
@@ -43,6 +57,8 @@ class MeetingTaskDraft extends Model
         return [
             'deadline' => 'date',
             'start_seconds' => 'float',
+            'priority' => 'integer',
+            'done_at' => 'datetime',
         ];
     }
 
@@ -69,5 +85,24 @@ class MeetingTaskDraft extends Model
     public function task(): BelongsTo
     {
         return $this->belongsTo(Task::class);
+    }
+
+    public function doneBy(): BelongsTo
+    {
+        return $this->belongsTo(User::class, 'done_by');
+    }
+
+    /**
+     * Whether the item is finished: ticked here, or its tracker task is completed.
+     * The tracker task is the source of truth for created items.
+     */
+    public function isDone(): bool
+    {
+        if ($this->status === self::STATUS_DONE) {
+            return true;
+        }
+
+        return $this->status === self::STATUS_CREATED
+            && $this->task?->status === TaskStatus::Completed;
     }
 }

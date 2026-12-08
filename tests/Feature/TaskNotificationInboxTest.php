@@ -68,7 +68,7 @@ class TaskNotificationInboxTest extends TestCase
             ->assertSee('Full inbox task');
     }
 
-    public function test_notifications_page_open_marks_read_and_goes_to_peek(): void
+    public function test_notifications_page_open_marks_read_and_peeks_in_place(): void
     {
         [$assignee, $task] = $this->notifyAssignee('Page open task');
         $notification = $assignee->fresh()->notifications->first();
@@ -77,9 +77,44 @@ class TaskNotificationInboxTest extends TestCase
 
         Volt::test('pages.notifications.index')
             ->call('open', $notification->id)
-            ->assertRedirect(route('tasks.index', ['peek' => $task->number]));
+            ->assertNoRedirect()
+            ->assertSet('peek', $task->number)
+            ->assertSee('data-ui="sheet"', false)
+            ->assertSee('Page open task')
+            ->assertDispatched('task-seen')
+            ->call('closePeek')
+            ->assertSet('peek', null)
+            ->assertNoRedirect()
+            ->assertDontSee('data-ui="sheet"', false);
 
         $this->assertNotNull($notification->fresh()->read_at);
+    }
+
+    public function test_notifications_page_keeps_peek_out_of_the_url(): void
+    {
+        [$assignee, $task] = $this->notifyAssignee('Peek url task');
+
+        $this->actingAs($assignee)
+            ->get('/notifications?peek='.$task->number)
+            ->assertOk()
+            ->assertDontSee('data-ui="sheet"', false);
+    }
+
+    public function test_notifications_page_does_not_peek_inaccessible_task(): void
+    {
+        [$assignee] = $this->notifyAssignee('Visible task');
+        $dept = $this->createDepartment();
+        $role = $this->createRoleWithPermissions($this->defaultPermissions());
+        $outsider = $this->createUserInDepartment($dept, 'Outsider '.uniqid(), role: $role);
+
+        $this->actingAs($outsider);
+
+        $hidden = \App\Models\Task::query()->latest('id')->first();
+
+        Volt::test('pages.notifications.index')
+            ->call('openPeek', $hidden->number)
+            ->assertSet('peek', null)
+            ->assertDontSee('data-ui="sheet"', false);
     }
 
     /** @return array{0: \App\Models\User, 1: \App\Models\Task} */

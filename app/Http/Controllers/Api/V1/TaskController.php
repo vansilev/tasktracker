@@ -3,6 +3,7 @@
 namespace App\Http\Controllers\Api\V1;
 
 use App\Http\Controllers\Controller;
+use App\Services\SettingsService;
 use App\Services\TaskApiService;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
@@ -82,6 +83,23 @@ class TaskController extends Controller
 
         return response()->json([
             'data' => $api->comment($request->user(), $number, $data['body']),
+        ], 201);
+    }
+
+    /**
+     * Attach a file to the task (multipart field "file"). Same checks as the
+     * web upload: task access, upload permission, size limit and file type.
+     */
+    public function uploadAttachment(Request $request, int $number, TaskApiService $api, SettingsService $settings): JsonResponse
+    {
+        $maxKb = (int) $settings->get('attachment_max_kb', 10240);
+
+        $data = $request->validate([
+            'file' => ['required', 'file', 'max:'.$maxKb],
+        ]);
+
+        return response()->json([
+            'data' => $api->attach($request->user(), $number, $data['file']),
         ], 201);
     }
 

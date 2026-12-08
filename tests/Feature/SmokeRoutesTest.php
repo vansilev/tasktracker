@@ -16,6 +16,14 @@ class SmokeRoutesTest extends TestCase
         $this->get('/')->assertRedirect('/login');
     }
 
+    public function test_forwarded_https_keeps_guest_redirect_on_https(): void
+    {
+        $response = $this->withHeader('X-Forwarded-Proto', 'https')->get('/tasks');
+
+        $response->assertRedirect();
+        $this->assertStringStartsWith('https://', (string) $response->headers->get('Location'));
+    }
+
     public function test_authenticated_user_can_access_core_routes(): void
     {
         $dept = $this->createDepartment();

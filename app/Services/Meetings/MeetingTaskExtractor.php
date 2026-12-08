@@ -80,7 +80,7 @@ class MeetingTaskExtractor
             $order = 0;
 
             foreach ($result['tasks'] ?? [] as $task) {
-                $title = trim((string) ($task['title'] ?? ''));
+                $title = $this->title((string) ($task['title'] ?? ''));
                 if ($title === '') {
                     continue;
                 }
@@ -99,20 +99,24 @@ class MeetingTaskExtractor
                 }
 
                 [$assignee, $reason] = $this->decide($mentioned, $mentionedName, $speakerUser, $organizer, $present);
+                $deadlinePhrase = trim((string) ($task['deadline_phrase'] ?? '')) ?: null;
 
                 MeetingTaskDraft::query()->create([
                     'meeting_id' => $meeting->id,
                     'title' => mb_substr($title, 0, 250),
-                    'description' => trim((string) ($task['details'] ?? '')) ?: null,
+                    'description' => trim((string) ($task['action'] ?? $task['details'] ?? '')) ?: null,
+                    'result' => $this->result((string) ($task['result'] ?? '')),
+                    'priority' => ! empty($task['urgent']) ? MeetingTaskDraft::PRIORITY_URGENT : MeetingTaskDraft::PRIORITY_DEFAULT,
                     'assignee_id' => $assignee?->id,
                     'assignment_reason' => $reason,
                     'mentioned_name' => $mentionedName,
                     'mentioned_user_id' => $mentioned?->id,
                     'speaker_name' => $speakerName,
                     'speaker_user_id' => $speakerUser?->id,
-                    'deadline' => $this->date($task['deadline'] ?? null),
-                    'deadline_phrase' => trim((string) ($task['deadline_phrase'] ?? '')) ?: null,
-                    'quote' => trim((string) ($task['quote'] ?? '')) ?: null,
+                    // Template: a due date only when one was said in the meeting.
+                    'deadline' => $deadlinePhrase ? $this->date($task['deadline'] ?? null) : null,
+                    'deadline_phrase' => $deadlinePhrase,
+                    'quote' => $this->unquote((string) ($task['quote'] ?? '')) ?: null,
                     'start_seconds' => isset($task['start_seconds']) && is_numeric($task['start_seconds']) ? (float) $task['start_seconds'] : null,
                     'status' => MeetingTaskDraft::STATUS_DRAFT,
                     'sort_order' => $order++,
@@ -200,22 +204,34 @@ class MeetingTaskExtractor
 
         $system = <<<'TXT'
         Ты помощник руководителя компании AVANT (морской учебный центр). Тебе дают транскрипт рабочей встречи.
-        Найди ДОГОВОРЁННОСТИ О ДЕЛАХ: что конкретный человек должен сделать после встречи — ему поручили или он сам взялся.
-        Не включай: общие рассуждения, отчёты о сделанном, пожелания без исполнителя и без действия, то, что сделали прямо на встрече.
-        Одна задача = одно действие. Повторы одной и той же договорённости объединяй. Не больше 40 задач.
-        Пройди транскрипт ПОСЛЕДОВАТЕЛЬНО от начала до конца, по каждому выступающему: на еженедельной встрече обычно 15–35 таких договорённостей,
-        и у каждого отчитывающегося (продажи, маркетинг, IT, учебный отдел, бухгалтерия) почти всегда есть свои. Не пропускай короткие «сделаю», «возьму», «посмотрю».
+        Найди ЗАДАЧИ — то, что конкретный человек должен сделать после встречи.
 
-        Для каждой задачи:
-        - title: коротко, по-русски, до 90 символов, ВСЕГДА с глагола в неопределённой форме («Подготовить…», «Проверить…», «Выслать…»), не «Вышли…» и не «Подготовьте…».
-        - details: 1–3 предложения контекста, чтобы исполнитель понял задачу без записи. По-русски.
-        - assignee_name: кому поручили, как его назвали на встрече (или null, если не назвали).
-        - assignee_user_id: id из справочника сотрудников, если уверен, кто это; иначе null. Не угадывай.
-        - speaker: ТОЧНО как подписан в транскрипте тот, кто произнёс поручение или взял задачу на себя.
-        - deadline: дата YYYY-MM-DD, если срок назван («до пятницы», «к 28-му»), считая от даты встречи; иначе null.
-        - deadline_phrase: как срок прозвучал дословно, или null.
-        - quote: дословная короткая цитата (до 200 символов), где это прозвучало.
+        КОГДА ЭТО ЗАДАЧА. Включай, только если выполнены все 3 условия:
+        1. Названо конкретное действие (сделать, проверить, подготовить, отправить).
+        2. Понятно, кто делает: человека назвали по имени, или он сам сказал «сделаю», «возьму», «посмотрю».
+        3. Решили делать, а не «было бы неплохо», «можно подумать», «надо бы когда-нибудь».
+        Не хватает хотя бы одного условия — это идея, а не задача: не включай.
+        Также не включай: отчёты о сделанном, то, что сделали прямо на встрече, задачи, о которых говорят как об уже поставленных.
+        Одна задача = одно действие. Повторы одной договорённости объединяй. Не больше 40 задач.
+        Пройди транскрипт ПОСЛЕДОВАТЕЛЬНО от начала до конца, по каждому выступающему: у каждого отчитывающегося
+        (продажи, маркетинг, IT, учебный отдел, бухгалтерия) обычно есть свои договорённости. Не пропускай короткие «сделаю».
+
+        КАК ПИСАТЬ. Всё по-русски, конкретно, без воды.
+        - title: одна строка, 5–10 слов, начинается с глагола в неопределённой форме (Проверить / Подготовить / Согласовать /
+          Исправить / Оценить / Отправить). Говорит, ЧТО сделать и С ЧЕМ.
+          Хорошо: «Проверить цены на карточках курсов на сайте». Плохо: «Цены», «Вопрос по сайту», «Обсудили цены», «Вышли…», «Подготовьте…».
+        - action: что сделать — 3–5 предложений, чтобы исполнитель понял задачу без записи.
+          Нельзя: пересказ всего обсуждения; «в ходе встречи было отмечено…», «обсуждался вопрос…»; предположения, которых не было на встрече.
+        - result: что должно быть на выходе — одно предложение, без слова «Результат».
+          Например: «Письменная оценка — способ реализации, сроки, стоимость.»
+        - quote: дословная фраза со встречи, где поручили или взяли задачу (до 200 символов), без кавычек.
+        - speaker: ТОЧНО как подписан в транскрипте тот, кто произнёс эту фразу.
         - start_seconds: время начала цитаты в секундах (число из меток [секунды]).
+        - assignee_name: кому поручили, как его назвали на встрече; если человек взялся сам — его имя; иначе null.
+        - assignee_user_id: id из справочника сотрудников, если уверен, кто это; иначе null. Не угадывай.
+        - deadline: дата YYYY-MM-DD, ТОЛЬКО если срок назвали («до пятницы», «к 28-му»), считая от даты встречи; иначе null. Не придумывай срок.
+        - deadline_phrase: как срок прозвучал дословно, или null.
+        - urgent: true, только если прямо сказали, что это срочно («срочно», «горит», «сегодня же», «в первую очередь»); иначе false.
 
         Также для каждого спикера транскрипта укажи user_id из справочника, если это сотрудник (имена бывают латиницей,
         по-украински, без фамилии), или external=true, если это человек со стороны (подрядчик, клиент, партнёр).
@@ -249,10 +265,12 @@ class MeetingTaskExtractor
                     'items' => [
                         'type' => 'object',
                         'additionalProperties' => false,
-                        'required' => ['title', 'details', 'assignee_name', 'assignee_user_id', 'speaker', 'deadline', 'deadline_phrase', 'quote', 'start_seconds'],
+                        'required' => ['title', 'action', 'result', 'assignee_name', 'assignee_user_id', 'speaker', 'deadline', 'deadline_phrase', 'quote', 'start_seconds', 'urgent'],
                         'properties' => [
                             'title' => ['type' => 'string'],
-                            'details' => ['type' => 'string'],
+                            'action' => ['type' => 'string'],
+                            'result' => ['type' => 'string'],
+                            'urgent' => ['type' => 'boolean'],
                             'assignee_name' => ['type' => ['string', 'null']],
                             'assignee_user_id' => ['type' => ['integer', 'null']],
                             'speaker' => ['type' => 'string'],
@@ -316,6 +334,28 @@ class MeetingTaskExtractor
         }
 
         return implode("\n", $lines);
+    }
+
+    /** One line, capital first letter, no full stop at the end. */
+    private function title(string $value): string
+    {
+        $value = rtrim($this->unquote(preg_replace('/\s+/u', ' ', $value) ?? ''), '.');
+
+        return $value === '' ? '' : mb_strtoupper(mb_substr($value, 0, 1)).mb_substr($value, 1);
+    }
+
+    /** Trims spaces and the quote marks the model sometimes wraps text in (multibyte-safe, unlike trim()). */
+    private function unquote(string $value): string
+    {
+        return preg_replace('/^[\s«»"“”„]+|[\s«»"“”„]+$/u', '', $value) ?? '';
+    }
+
+    /** One sentence; the model sometimes repeats the «Результат:» label itself. */
+    private function result(string $value): ?string
+    {
+        $value = trim(preg_replace('/^\s*(результат|result)\s*[:—-]\s*/iu', '', $value) ?? '');
+
+        return $value === '' ? null : mb_strtoupper(mb_substr($value, 0, 1)).mb_substr($value, 1);
     }
 
     private function date(mixed $value): ?string

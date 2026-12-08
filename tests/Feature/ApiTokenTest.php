@@ -26,7 +26,8 @@ class ApiTokenTest extends TestCase
             ->assertSee('videos/cursor-desktop-uk.mp4')
             ->assertSee('videos/cursor-web-uk.mp4')
             ->assertSee(__('api_token.step_1_title'))
-            ->assertDontSee('https://task.avant.od.ua/mcp')
+            ->assertSee(__('api_token.claude_title'))
+            ->assertSee('https://task.avant.od.ua/mcp')
             ->assertDontSee(__('api_token.step_2_title'))
             ->assertSee(__('api_token.empty'));
     }
