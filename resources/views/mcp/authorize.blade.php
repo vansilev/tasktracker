@@ -45,9 +45,9 @@
             <input type="hidden" name="state" value="">
             <input type="hidden" name="client_id" value="{{ $client->id }}">
             <input type="hidden" name="auth_token" value="{{ $authToken }}">
-            <x-primary-button class="w-full justify-center">
+            <x-button variant="primary" type="submit" class="w-full justify-center">
                 {{ __('mcp_oauth.allow') }}
-            </x-primary-button>
+            </x-button>
         </form>
     </div>
 </x-guest-layout>
