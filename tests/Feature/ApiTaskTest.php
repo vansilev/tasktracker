@@ -6,6 +6,7 @@ use App\Enums\SystemType;
 use App\Enums\TaskStatus;
 use App\Models\TaskAttachment;
 use App\Models\User;
+use App\Services\TaskAttachmentService;
 use Illuminate\Http\UploadedFile;
 use Illuminate\Support\Facades\Storage;
 use Laravel\Sanctum\Sanctum;
@@ -206,5 +207,41 @@ class ApiTaskTest extends TestCase
             ->assertSuccessful();
 
         $this->assertDatabaseCount('personal_access_tokens', 1);
+    }
+
+    public function test_attachment_download_returns_image_and_hides_from_outsider(): void
+    {
+        Storage::fake('attachments');
+
+        $dept = $this->createDepartment();
+        $other = $this->createDepartment('Other');
+        $role = $this->createRoleWithPermissions($this->defaultPermissions(), [$dept->id]);
+        $initiator = $this->createUserInDepartment($dept, 'Initiator', role: $role);
+        $assignee = $this->createUserInDepartment($dept, 'Assignee', role: $role);
+        $outsider = $this->createUserInDepartment(
+            $other,
+            'Outsider',
+            role: $this->createRoleWithPermissions($this->defaultPermissions(), [$other->id]),
+        );
+        $task = $this->createTask($initiator, $assignee, $this->createCategory());
+        $attachment = app(TaskAttachmentService::class)->store(
+            $task,
+            $initiator,
+            UploadedFile::fake()->image('shot.png', 10, 10),
+        );
+
+        Sanctum::actingAs($assignee);
+        $this->getJson('/api/v1/tasks/'.$task->number)
+            ->assertOk()
+            ->assertJsonPath('data.attachments.0.id', $attachment->id)
+            ->assertJsonPath('data.attachments.0.is_image', true);
+
+        $this->get('/api/v1/tasks/'.$task->number.'/attachments/'.$attachment->id)
+            ->assertOk()
+            ->assertHeader('Content-Type', 'image/png');
+
+        Sanctum::actingAs($outsider);
+        $this->get('/api/v1/tasks/'.$task->number.'/attachments/'.$attachment->id)
+            ->assertNotFound();
     }
 }

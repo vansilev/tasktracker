@@ -107,4 +107,18 @@ class TaskAttachmentService
 
         return Storage::disk('attachments')->path($attachment->path);
     }
+
+    public function contents(TaskAttachment $attachment, User $user): string
+    {
+        $this->downloadPath($attachment, $user);
+
+        $contents = Storage::disk('attachments')->get($attachment->path);
+        if (! is_string($contents) || $contents === '') {
+            throw ValidationException::withMessages([
+                'file' => [__('task.attachment_not_found')],
+            ]);
+        }
+
+        return $contents;
+    }
 }

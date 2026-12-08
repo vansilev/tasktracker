@@ -22,6 +22,9 @@ Route::prefix('v1')->group(function () {
         Route::post('tasks', [TaskController::class, 'store']);
         Route::get('tasks/{number}', [TaskController::class, 'show'])->whereNumber('number');
         Route::post('tasks/{number}/attachments', [TaskController::class, 'uploadAttachment'])->whereNumber('number');
+        Route::get('tasks/{number}/attachments/{id}', [TaskController::class, 'attachment'])
+            ->whereNumber('number')
+            ->whereNumber('id');
         Route::post('tasks/{number}/comments', [TaskController::class, 'comment'])->whereNumber('number');
         Route::post('tasks/{number}/transition', [TaskController::class, 'transition'])->whereNumber('number');
     });

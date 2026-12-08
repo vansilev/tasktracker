@@ -5,8 +5,11 @@ namespace App\Http\Controllers\Api\V1;
 use App\Http\Controllers\Controller;
 use App\Services\SettingsService;
 use App\Services\TaskApiService;
+use App\Services\TaskAttachmentService;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\Response;
+use Symfony\Component\HttpFoundation\BinaryFileResponse;
 
 class TaskController extends Controller
 {
@@ -44,6 +47,28 @@ class TaskController extends Controller
     {
         return response()->json([
             'data' => $api->show($request->user(), $number),
+        ]);
+    }
+
+    public function attachment(
+        Request $request,
+        int $number,
+        int $id,
+        TaskApiService $api,
+        TaskAttachmentService $attachments,
+    ): BinaryFileResponse {
+        $attachment = $api->attachment($request->user(), $number, $id);
+        $path = $attachments->downloadPath($attachment, $request->user());
+
+        if ($attachment->isPreviewable()) {
+            return Response::file($path, [
+                'Content-Type' => $attachment->isPdf() ? 'application/pdf' : $attachment->mime,
+                'Content-Disposition' => 'inline; filename="'.$attachment->filename.'"',
+            ]);
+        }
+
+        return Response::download($path, $attachment->filename, [
+            'Content-Type' => $attachment->mime,
         ]);
     }
 

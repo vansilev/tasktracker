@@ -14,7 +14,7 @@ use Laravel\Mcp\Server\Tool;
 use Laravel\Mcp\Server\Tools\Annotations\IsReadOnly;
 
 #[Name('get_task')]
-#[Description('Full task card by public number: description, comments, checklist, history, allowed_transitions. Example: number=224.')]
+#[Description('Full task card by public number: description, comments, checklist, history, attachments, allowed_transitions. Example: number=224. Image attachments: call get_attachment with number and id.')]
 #[IsReadOnly]
 class GetTaskTool extends Tool
 {

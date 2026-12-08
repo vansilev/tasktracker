@@ -7,8 +7,10 @@ use App\Enums\TaskStatus;
 use App\Models\Category;
 use App\Models\Department;
 use App\Models\Task;
+use App\Models\TaskAttachment;
 use App\Models\User;
 use Illuminate\Auth\AuthenticationException;
+use Illuminate\Database\Eloquent\ModelNotFoundException;
 use Illuminate\Http\UploadedFile;
 use Illuminate\Support\Facades\Validator;
 use Illuminate\Validation\ValidationException;
@@ -58,6 +60,20 @@ class TaskApiService
     public function show(User $user, int $number): array
     {
         return $this->presenter->detail($this->query->findByNumber($user, $number), $user);
+    }
+
+    public function attachment(User $user, int $number, int $id): TaskAttachment
+    {
+        $task = $this->query->findByNumber($user, $number);
+        $attachment = $task->attachments()->whereKey($id)->first();
+
+        if ($attachment === null) {
+            throw (new ModelNotFoundException)->setModel(TaskAttachment::class, [$id]);
+        }
+
+        $this->attachments->downloadPath($attachment, $user);
+
+        return $attachment;
     }
 
     /**

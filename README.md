@@ -140,7 +140,7 @@ app/Services/ExcelTaskImportService.php  — импорт Excel (команда 
 app/Services/SettingsService.php         — настройки (БД → config)
 app/Services/UserLifecycleService.php    — пользователи, перевод между отделами
 app/Services/AuditLogService.php         — журнал админ-действий
-app/Services/TaskApiService.php          — REST + MCP (список, карточка, create/comment/transition)
+app/Services/TaskApiService.php          — REST + MCP (список, карточка, вложения, create/comment/transition)
 app/Mcp/Servers/TaskTrackerServer.php    — MCP-сервер `/mcp`
 app/Http/Middleware/EnsureUserIsActive.php
 app/Console/Commands/SendTaskReminders.php
@@ -169,6 +169,7 @@ php artisan tasktracker:issue-api-token you@tcsavant.com --name=cursor-mcp
 | GET | `/api/v1/me` | Текущий пользователь |
 | GET | `/api/v1/tasks` | Список (`q`, `tab`, `status`, `open`, `assignee_email`, …) |
 | GET | `/api/v1/tasks/{number}` | Карточка |
+| GET | `/api/v1/tasks/{number}/attachments/{id}` | Файл вложения |
 | POST | `/api/v1/tasks` | Создать |
 | POST | `/api/v1/tasks/{number}/comments` | Комментарий |
 | POST | `/api/v1/tasks/{number}/transition` | Сменить статус |

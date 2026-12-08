@@ -128,13 +128,9 @@ class TaskPresenter
                     'created_at' => optional($row['entry']->created_at)?->toIso8601String(),
                 ])->values()->all(),
             'attachments' => $task->attachments
-                ->map(fn (TaskAttachment $file) => [
-                    'id' => $file->id,
-                    'filename' => $file->filename,
-                    'mime' => $file->mime,
-                    'size' => $file->size,
-                    'comment_id' => $file->comment_id,
-                ])->values()->all(),
+                ->map(fn (TaskAttachment $file) => $this->attachment($file))
+                ->values()
+                ->all(),
             'allowed_transitions' => array_map(
                 fn ($status) => $status->value,
                 $this->workflow->allowedTransitions($actor, $task),
@@ -155,6 +151,21 @@ class TaskPresenter
             'author' => $this->user($comment->author),
             'created_at' => optional($comment->created_at)?->toIso8601String(),
             'edited_at' => optional($comment->edited_at)?->toIso8601String(),
+        ];
+    }
+
+    /**
+     * @return array<string, mixed>
+     */
+    public function attachment(TaskAttachment $file): array
+    {
+        return [
+            'id' => $file->id,
+            'filename' => $file->filename,
+            'mime' => $file->mime,
+            'size' => $file->size,
+            'comment_id' => $file->comment_id,
+            'is_image' => $file->isImage(),
         ];
     }
 
