@@ -105,6 +105,34 @@ JSON;
     {
         return 'Bearer '.($this->plainToken ?? '');
     }
+
+    #[Computed]
+    public function mcpConnections()
+    {
+        return Auth::user()
+            ->oauthAccessTokens()
+            ->with('client')
+            ->where('revoked', false)
+            ->where(function ($query): void {
+                $query->whereNull('expires_at')->orWhere('expires_at', '>', now());
+            })
+            ->latest('created_at')
+            ->get()
+            ->unique('client_id')
+            ->values();
+    }
+
+    public function revokeMcpClient(string $clientId): void
+    {
+        $tokens = Auth::user()->oauthAccessTokens()->where('client_id', $clientId)->get();
+
+        foreach ($tokens as $token) {
+            $token->refreshToken?->revoke();
+            $token->revoke();
+        }
+
+        unset($this->mcpConnections);
+    }
 }; ?>
 
 <section>
@@ -116,6 +144,11 @@ JSON;
         <p class="mt-1 text-xs text-gray-500">
             {{ __('api_token.guide_mcp') }}
         </p>
+
+        <div class="mt-4 rounded-lg border border-indigo-100 bg-indigo-50 p-4">
+            <h3 class="text-sm font-semibold text-gray-900">{{ __('api_token.claude_title') }}</h3>
+            <p class="mt-1 text-sm text-gray-700">{{ __('api_token.claude_body') }}</p>
+        </div>
     </header>
 
     <div wire:ignore x-data="{ video: null }" class="mt-4 rounded-lg border border-indigo-100 bg-indigo-50 p-4">
@@ -434,6 +467,33 @@ JSON;
                     {{ __('api_token.limit', ['max' => (int) config('tasktracker.api_token_limit')]) }}
                 </p>
             @endif
+        @endif
+
+        @if ($this->mcpConnections->isNotEmpty())
+            <h3 class="mt-5 text-sm font-semibold text-gray-900">{{ __('api_token.mcp_connections_title') }}</h3>
+            <p class="mt-1 text-xs text-gray-500">{{ __('api_token.mcp_connections_hint') }}</p>
+            <ul class="mt-2 divide-y divide-gray-100">
+                @foreach ($this->mcpConnections as $connection)
+                    <li wire:key="mcp-client-{{ $connection->client_id }}" class="flex items-start justify-between gap-3 py-2.5">
+                        <div class="min-w-0">
+                            <p class="text-sm text-gray-900 break-words">{{ $connection->client?->name }}</p>
+                            <p class="text-xs text-gray-500">
+                                {{ __('api_token.created') }}
+                                {{ $connection->created_at?->timezone(config('app.timezone'))->format('d.m.Y H:i') }}
+                            </p>
+                        </div>
+
+                        <x-action-button
+                            variant="danger"
+                            type="button"
+                            wire:click="revokeMcpClient('{{ $connection->client_id }}')"
+                            wire:confirm="{{ __('api_token.mcp_disconnect_confirm') }}"
+                        >
+                            {{ __('api_token.mcp_disconnect') }}
+                        </x-action-button>
+                    </li>
+                @endforeach
+            </ul>
         @endif
     </div>
 </section>
